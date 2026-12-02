@@ -75,6 +75,8 @@ export class Timeline {
   private anchored = false;
   /** Where in the file, in seconds, the stream time `startSec` lands: 0 until a restart. */
   private offsetSec = 0;
+  /** Tracks whose next fragment starts at a set place in the file, in seconds (see place). */
+  private placed = new Map<number, number>();
 
   /** Read each track's timescale from an init segment (moov > trak > tkhd, mdia > mdhd). */
   learn(init: Uint8Array): void {
@@ -89,9 +91,23 @@ export class Timeline {
    */
   restart(atSec: number): void {
     this.shift.clear();
+    this.placed.clear();
     this.startSec = null;
     this.anchored = false;
     this.offsetSec = atSec;
+  }
+
+  /**
+   * The clock of `tracks` alone jumps: the next fragment of each starts
+   * `atSec` seconds into the file whatever its timestamp says, and the ones
+   * after it follow on. The other tracks stay where they are. For a stream
+   * whose video and audio do not change clocks together.
+   */
+  place(tracks: number[], atSec: number): void {
+    for (const track of tracks) {
+      this.shift.delete(track);
+      this.placed.set(track, atSec);
+    }
   }
 
   /**
@@ -163,6 +179,14 @@ export class Timeline {
       }
     }
     // The earliest start among the tracks first seen here, in seconds, becomes offsetSec (0 in a file without restarts).
+    // A track with a place of its own takes it from its next fragment, apart from the others.
+    for (const t of tfdts) {
+      const ts = this.timescales.get(t.track);
+      const at = this.placed.get(t.track);
+      if (at === undefined || !ts || this.shift.has(t.track)) continue;
+      this.shift.set(t.track, t.time - BigInt(Math.round(at * ts)));
+      this.placed.delete(t.track);
+    }
     const fresh = tfdts.filter((t) => !this.shift.has(t.track));
     for (const t of fresh) {
       const ts = this.timescales.get(t.track);
@@ -419,6 +443,45 @@ function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
   if (a.byteLength !== b.byteLength) return false;
   for (let i = 0; i < a.byteLength; i++) if (a[i] !== b[i]) return false;
   return true;
+}
+
+/**
+ * The stream types an MPEG-TS segment's program map lists, one per elementary
+ * stream (0x1b H.264, 0x0f AAC, 0x24 HEVC, 0x81 AC-3 and so on). Null when the
+ * bytes hold no PAT and PMT: not MPEG-TS, or cut before them. Reads the PAT for
+ * the first program's PMT, then that PMT, each from the packet it starts in.
+ */
+export function tsStreamTypes(data: Uint8Array): number[] | null {
+  let pmtPid = -1;
+  for (let at = 0; at + 188 <= data.byteLength; at += 188) {
+    if (data[at] !== 0x47) return null;
+    const pid = ((data[at + 1]! & 0x1f) << 8) | data[at + 2]!;
+    const starts = (data[at + 1]! & 0x40) !== 0;
+    const adaptation = (data[at + 3]! >> 4) & 3;
+    if (!starts || !(adaptation & 1) || (pid !== 0 && pid !== pmtPid)) continue;
+    const end = at + 188;
+    // Past the adaptation field, if any, and the pointer field, to the section.
+    let p = at + 4;
+    if (adaptation & 2) p += 1 + data[p]!;
+    if (p >= end) continue;
+    p += 1 + data[p]!;
+    if (p + 12 > end) continue;
+    // A section ends with a 4 byte CRC, and may run past this packet: then only what is here is read.
+    const stop = Math.min(end, p + 3 + (((data[p + 1]! & 0x0f) << 8) | data[p + 2]!) - 4);
+    if (pid === 0) {
+      // PAT: program numbers and PIDs after an 8 byte header. Program 0 is the network table.
+      for (let q = p + 8; q + 4 <= stop; q += 4) {
+        if (((data[q]! << 8) | data[q + 1]!) === 0) continue;
+        pmtPid = ((data[q + 2]! & 0x1f) << 8) | data[q + 3]!;
+        break;
+      }
+    } else {
+      const types: number[] = [];
+      for (let q = p + 12 + (((data[p + 10]! & 0x0f) << 8) | data[p + 11]!); q + 5 <= stop; q += 5 + (((data[q + 3]! & 0x0f) << 8) | data[q + 4]!)) types.push(data[q]!);
+      return types;
+    }
+  }
+  return null;
 }
 
 export function sniffContainer(first: Uint8Array): 'ts' | 'fmp4' | 'unknown' {
@@ -748,6 +811,14 @@ export interface MergeSink {
    * first fragments' startOf.
    */
   anchor(startSec: number): void;
+  /**
+   * The stream's clock jumps for both tracks: the fragments from here on are
+   * placed from `atSec` seconds into the file. Call anchor again before the
+   * next push, with the earlier of the two next fragments' startOf.
+   */
+  discontinuity(atSec: number): void;
+  /** The clock of one side alone jumps: its next fragment starts `atSec` seconds into the file (see Timeline.place). */
+  place(side: Side, atSec: number): void;
   push(side: Side, fragment: Uint8Array): Promise<void>;
   flush(): Promise<void>;
   /** The joined init written at offset 0, or null before setInits. */
@@ -782,6 +853,12 @@ export function mergeSink(write: Write, durationSec: number): MergeSink {
     },
     anchor(startSec) {
       timeline.anchor(startSec);
+    },
+    discontinuity(atSec) {
+      timeline.restart(atSec);
+    },
+    place(side, atSec) {
+      if (joined) timeline.place(side === 'audio' ? [joined.audioTrackId] : joined.videoTrackIds, atSec);
     },
     async push(side, fragment) {
       if (!joined) throw new Error('The merge needs both init segments before the first fragment');

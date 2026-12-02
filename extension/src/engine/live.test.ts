@@ -102,7 +102,7 @@ async function record(url: string, freshUrl?: Platform['freshUrl']) {
     },
     freshUrl,
   };
-  const engine = new Engine(host, undefined, { silentMs: 1500, relocateMs: 100, staleMs: 300 });
+  const engine = new Engine(host, undefined, { silentMs: 1500, relocateMs: 100, staleMs: 300, holdMs: 200 });
   const started = await engine.start(candidate(url), 'v0');
   expect(started.ok).toBe(true);
   const failed = await over;

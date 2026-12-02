@@ -110,6 +110,59 @@ describe('Sniffer folding', () => {
   });
 });
 
+describe('Sniffer: a stream whose video and audio are separate playlists', () => {
+  let sniffer: InstanceType<typeof Sniffer>;
+  const shownUrls = async () => (await sniffer.forTab(TAB)).map((c) => c.url).sort();
+  const DIR = 'https://edge.example/llhls/app/cam/';
+  const HLS = 'application/vnd.apple.mpegurl';
+  const list = (session: number, kind: 'vo' | 'ao', rate: number) => `${DIR}chunklist_k_session${session}_${kind}_b${rate}_cmaf.m3u8`;
+
+  beforeEach(() => {
+    sniffer = new Sniffer();
+    sniffer.listen();
+  });
+
+  it("folds the page's own playlists under a master that names them after another session, whichever came first", async () => {
+    await respond(`${DIR}playlist.m3u8?nc=0.7340912345678`, HLS);
+    // The player loads its video playlist before the master is inspected, and its audio playlist after.
+    await respond(list(76359142, 'vo', 1200000), HLS);
+    const master = (await sniffer.forTab(TAB)).find((c) => c.url.includes('playlist.m3u8'))!;
+    // What Magpie's own read of the master listed: the same playlists under its session's names.
+    sniffer.learn(master.id, inspection(master.id, 'hls', [list(27811008, 'vo', 1200000), list(27811008, 'vo', 2400000), list(27811008, 'ao', 500000)]));
+    await respond(`${list(76359142, 'ao', 500000)}?_HLS_msn=6831&_HLS_part=0`, HLS);
+    // The player switches quality: another playlist of the same stream.
+    await respond(list(76359142, 'vo', 2400000), HLS);
+    expect(await shownUrls()).toEqual([`${DIR}playlist.m3u8?nc=0.7340912345678`]);
+    // The player loads the master again with another cache buster: still the one row.
+    await respond(`${DIR}playlist.m3u8?nc=0.0519823377125`, HLS);
+    expect(await sniffer.forTab(TAB)).toHaveLength(1);
+  });
+
+  it('leaves a playlist of another stream in its own row', async () => {
+    await respond(`${DIR}playlist.m3u8`, HLS);
+    const master = (await sniffer.forTab(TAB))[0]!;
+    sniffer.learn(master.id, inspection(master.id, 'hls', [list(27811008, 'vo', 1200000)]));
+    await respond('https://edge.example/llhls/app/other/chunklist_k_session76359142_vo_b1200000_cmaf.m3u8', HLS);
+    expect(await sniffer.forTab(TAB)).toHaveLength(2);
+  });
+
+  it('folds an audio playlist under the video playlist it is the sound of, and tags half a stream that found no other half', async () => {
+    await respond(`${DIR}video_only.m3u8`, HLS);
+    await respond(`${DIR}audio_only.m3u8`, HLS);
+    const rows = await sniffer.forTab(TAB);
+    const video = rows.find((c) => c.url.includes('video_only'))!;
+    const audio = rows.find((c) => c.url.includes('audio_only'))!;
+    // Each inspected alone: the video has no sound, the audio no picture.
+    sniffer.learn(video.id, { candidateId: video.id, kind: 'hls', variants: [], notes: [], tracks: 'video' });
+    expect((await sniffer.get(video.id))?.tracks).toBe('video');
+    // The audio's inspection found the video.
+    sniffer.learn(audio.id, { candidateId: audio.id, kind: 'hls', variants: [], notes: [], tracks: 'audio', pairedWith: video.id });
+    expect(await shownUrls()).toEqual([video.url]);
+    expect((await sniffer.get(video.id))?.tracks).toBeUndefined();
+    expect((await sniffer.get(audio.id))?.parentId).toBe(video.id);
+  });
+});
+
 describe('Sniffer.freshUrl', () => {
   let sniffer: InstanceType<typeof Sniffer>;
   beforeEach(() => {

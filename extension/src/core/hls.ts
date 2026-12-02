@@ -3,7 +3,10 @@
  *  - master playlists: EXT-X-STREAM-INF variants and EXT-X-MEDIA audio groups
  *  - media playlists: EXTINF segments, EXT-X-MAP init segments, EXT-X-KEY
  *    (NONE / AES-128), EXT-X-BYTERANGE, EXT-X-MEDIA-SEQUENCE, EXT-X-ENDLIST,
- *    EXT-X-DISCONTINUITY
+ *    EXT-X-DISCONTINUITY and EXT-X-DISCONTINUITY-SEQUENCE
+ * LL-HLS partial segments and preload hints are left out on purpose: every
+ * part is listed again as a whole segment once it is complete. The sibling
+ * playlists an LL-HLS playlist reports (EXT-X-RENDITION-REPORT) are kept.
  */
 import { languageName } from './format';
 
@@ -62,6 +65,13 @@ export interface HlsSegment {
   map: { uri: string; byteRange?: ByteRange } | null;
   discontinuity: boolean;
   /**
+   * Which stretch of one clock the segment belongs to: EXT-X-DISCONTINUITY-SEQUENCE
+   * plus the EXT-X-DISCONTINUITY tags up to and including its own. The
+   * renditions of one stream count alike, so a video and its separate audio
+   * change clocks at the same number. Unset means 0.
+   */
+  epoch?: number;
+  /**
    * When the segment starts on the wall clock, epoch ms: its own
    * EXT-X-PROGRAM-DATE-TIME, or the last one before it plus the durations
    * since, as the HLS spec has it. Unset before the first such tag.
@@ -80,6 +90,8 @@ export interface HlsMedia {
   twitch: boolean;
   /** "fmp4" when EXT-X-MAP present, "ts" otherwise (best guess). */
   container: 'fmp4' | 'ts' | 'unknown';
+  /** The other playlists of the same stream an LL-HLS playlist reports on (EXT-X-RENDITION-REPORT), as absolute URLs. */
+  reports?: string[];
 }
 
 /** The shape both the HLS and the DASH parsers emit for one stream. */
@@ -174,6 +186,8 @@ function parseMedia(lines: string[], baseUrl: string): HlsMedia {
   let pendingByteRange: ByteRange | undefined;
   let pendingDiscontinuity = false;
   let twitch = false;
+  let epoch = 0;
+  const reports: string[] = [];
   let prevEnd = 0;
   let mapPrevEnd = 0;
   let start = 0;
@@ -187,8 +201,15 @@ function parseMedia(lines: string[], baseUrl: string): HlsMedia {
       mediaSequence = Number(line.split(':')[1]);
     } else if (line.startsWith('#EXT-X-ENDLIST')) {
       endList = true;
+    } else if (line.startsWith('#EXT-X-DISCONTINUITY-SEQUENCE:')) {
+      // Counts the discontinuities that left a live window, so the numbers stay the same from one reload to the next.
+      epoch += Number(line.split(':')[1]) || 0;
     } else if (line.startsWith('#EXT-X-DISCONTINUITY')) {
       pendingDiscontinuity = true;
+      epoch++;
+    } else if (line.startsWith('#EXT-X-RENDITION-REPORT:')) {
+      const uri = parseAttributes(line.slice('#EXT-X-RENDITION-REPORT:'.length)).URI;
+      if (uri) reports.push(resolveUrl(uri, baseUrl));
     } else if (line.startsWith('#EXT-X-TWITCH-')) {
       twitch = true;
     } else if (line.startsWith('#EXT-X-PROGRAM-DATE-TIME:')) {
@@ -232,6 +253,7 @@ function parseMedia(lines: string[], baseUrl: string): HlsMedia {
         key: { ...key },
         map,
         discontinuity: pendingDiscontinuity,
+        ...(epoch ? { epoch } : {}),
         ...(date !== undefined ? { date } : {}),
       });
       if (date !== undefined) date += pendingDuration * 1000;
@@ -240,10 +262,6 @@ function parseMedia(lines: string[], baseUrl: string): HlsMedia {
       pendingTitle = '';
       pendingByteRange = undefined;
       pendingDiscontinuity = false;
-      if (!pendingByteRange) {
-        // byte ranges without an explicit offset continue from the previous
-        // segment's end, which parseByteRange tracks via prevEnd.
-      }
     }
   }
 
@@ -264,6 +282,7 @@ function parseMedia(lines: string[], baseUrl: string): HlsMedia {
     totalDuration: segments.reduce((a, s) => a + s.duration, 0),
     twitch,
     container,
+    ...(reports.length ? { reports } : {}),
   };
 }
 
@@ -282,6 +301,20 @@ export function liveStartIndex(media: HlsMedia, leadInSec: number): number {
     start--;
   }
   return start;
+}
+
+/** Codec names (RFC 6381) that are audio. */
+const AUDIO_CODEC = /^(mp4a|ac-3|ec-3|ac-4|opus|flac|alac|vorbis|mp3|dts[a-z+-]?|mha1|mhm1)\b/i;
+
+/**
+ * True when a variant's CODECS names audio and nothing else: the audio only
+ * variant some masters list beside their video, for players on a poor
+ * connection. A variant without CODECS, or with a RESOLUTION, is not one.
+ */
+export function audioOnlyVariant(v: Pick<HlsVariant, 'codecs' | 'resolution'>): boolean {
+  if (v.resolution || !v.codecs) return false;
+  const codecs = v.codecs.split(',').map((c) => c.trim()).filter(Boolean);
+  return codecs.length > 0 && codecs.every((c) => AUDIO_CODEC.test(c));
 }
 
 export function variantLabel(v: HlsVariant): string {

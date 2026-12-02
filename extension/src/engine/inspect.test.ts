@@ -110,12 +110,15 @@ describe('inspect: DASH DRM per representation', () => {
 });
 
 describe('inspect: DASH representations without an init segment', () => {
-  it('saves video only, saying why, when the audio template names no init', async () => {
+  it('refuses the MPD, saying why, when its only audio names no init: never a video without its sound', async () => {
     serve({ [MPD_URL]: text(mpd(videoSet(SD) + audioSet(AUDIO, BARE_TEMPLATE))) });
+    await expect(inspect(candidate(MPD_URL))).rejects.toThrow(/Left out audio English 128 kbps: no initialization segment.*Magpie does not save a video without its sound/);
+  });
+
+  it('still saves an MPD that has no audio at all', async () => {
+    serve({ [MPD_URL]: text(mpd(videoSet(SD))) });
     const i = await inspect(candidate(MPD_URL));
     expect(i.variants.map((v) => v.label)).toEqual(['640x360 · 1000 kbps · avc1.64001f']);
-    expect(i.variants[0]!.audioUri).toBeUndefined();
-    expect(i.notes.join(' ')).toMatch(/Left out audio English 128 kbps: no initialization segment.*video only/);
   });
 
   it('refuses an MPD whose video names no init', async () => {
@@ -183,6 +186,37 @@ describe('inspect: HLS separate audio', () => {
     const i = await inspect(candidate(MASTER, { kind: 'hls', live: true }));
     expect(i.variants[0]!.label).toBe('1280x720 · 2000 kbps + English');
     expect(i.variants[0]!.audioUri).toBe('https://cdn.example/hls/audio.m3u8');
+  });
+
+  const variant = (bandwidth: number, resolution: string, group: string) => `#EXT-X-STREAM-INF:BANDWIDTH=${bandwidth},RESOLUTION=${resolution},AUDIO="${group}"\nv${resolution}.m3u8\n`;
+  const rendition = (group: string, uri: string) => `#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="${group}",NAME="Main",DEFAULT=YES,URI="${uri}"\n`;
+
+  it('refuses a stream whose only audio cannot be read, instead of offering it without sound', async () => {
+    serve({ [MASTER]: text(`#EXTM3U\n${rendition('aud', 'gone.m3u8')}${variant(2000000, '1280x720', 'aud')}`) });
+    const r = await new Engine(platform).inspect(candidate(MASTER, { kind: 'hls' }));
+    expect(r.ok ? r.value.variants : r.error).toBe('The audio rendition could not be read (HTTP 404 for https://cdn.example/hls/gone.m3u8). Magpie does not save a video without its sound.');
+  });
+
+  it('leaves out only the qualities whose audio cannot be merged, with a note', async () => {
+    serve({
+      [MASTER]: text(`#EXTM3U\n${rendition('hi', 'gone.m3u8')}${rendition('lo', 'audio.m3u8')}${variant(6000000, '1920x1080', 'hi')}${variant(2000000, '1280x720', 'lo')}`),
+      'https://cdn.example/hls/audio.m3u8': text(PLAYLIST),
+    });
+    const i = await inspect(candidate(MASTER, { kind: 'hls' }));
+    expect(i.variants.map((v) => v.label)).toEqual(['1280x720 · 2000 kbps + Main']);
+    expect(i.notes.join(' ')).toMatch(/could not be read \(HTTP 404.*The qualities that use it are left out/);
+  });
+
+  it('never lists the audio only variant a master has beside its video, and keeps a master of nothing else as audio', async () => {
+    const audioOnly = '#EXT-X-STREAM-INF:BANDWIDTH=64000,CODECS="mp4a.40.2"\nsound.m3u8\n';
+    serve({ [MASTER]: text(`#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1280x720,CODECS="avc1.64001f,mp4a.40.2"\nvideo.m3u8\n${audioOnly}`) });
+    const i = await inspect(candidate(MASTER, { kind: 'hls' }));
+    expect(i.variants.map((v) => v.uri)).toEqual(['https://cdn.example/hls/video.m3u8']);
+    // The player may still load it, so its row folds under the master like any other.
+    expect(i.children).toContain('https://cdn.example/hls/sound.m3u8');
+    serve({ [MASTER]: text(`#EXTM3U\n${audioOnly}`) });
+    const radio = await inspect(candidate(MASTER, { kind: 'hls' }));
+    expect(radio.variants).toMatchObject([{ uri: 'https://cdn.example/hls/sound.m3u8', audioOnly: true }]);
   });
 });
 

@@ -1,5 +1,5 @@
 import { browser } from 'wxt/browser';
-import { candidateId, detect, manifestUrl, matchesFoldRule, sameStream } from '../core/detect';
+import { candidateId, detect, manifestUrl, matchesFoldRule, sameRendition, sameStream } from '../core/detect';
 import type { Candidate, Envelope, Inspection, MediaInfo, MediaKind } from '../core/types';
 import { pageTitleFor } from './pagetitle';
 
@@ -112,6 +112,21 @@ export class Sniffer {
         if (other.live) c.live = true;
         changed = true;
       }
+    }
+    // A playlist that is the sound of another row's video goes under that row, which saves both.
+    const video = inspection.pairedWith ? this.byTab.get(c.tabId)?.get(inspection.pairedWith) : undefined;
+    if (video && video !== c && !c.parentId && video.parentId !== c.id) {
+      c.parentId = video.id;
+      video.children = [...new Set([...(video.children ?? []), manifestUrl(c.url)])];
+      if (video.tracks) delete video.tracks;
+      changed = true;
+    }
+    // Half a stream with no other half in sight says so on its card.
+    const tracks = c.parentId ? undefined : inspection.tracks;
+    if (c.tracks !== tracks) {
+      if (tracks) c.tracks = tracks;
+      else delete c.tracks;
+      changed = true;
     }
     if (!changed) return;
     void this.persist();
@@ -287,7 +302,9 @@ export class Sniffer {
       seenAt: Date.now(),
     };
     if (incognito) candidate.incognito = true;
-    const parent = [...tabMap.values()].find((m) => folds(m, { url, kind }));
+    // The master that lists this very URL, before one that lists a playlist only named like it.
+    const masters = [...tabMap.values()];
+    const parent = masters.find((m) => folds(m, { url, kind }, true)) ?? masters.find((m) => folds(m, { url, kind }));
     if (parent) candidate.parentId = parent.id;
     tabMap.set(id, candidate);
     this.remember(tabId, url, id);
@@ -389,16 +406,21 @@ export class Sniffer {
  * under an MPD, when one of its fold rules matches (see matchesFoldRule). A
  * post takes the HLS master its player loads, which it lists as a child.
  */
-function folds(parent: Candidate, child: { url: string; kind: MediaKind }): boolean {
-  if (parent.kind === 'post') return child.kind === 'hls' && listsChild(parent, child.url);
+function folds(parent: Candidate, child: { url: string; kind: MediaKind }, exact = false): boolean {
+  if (parent.kind === 'post') return child.kind === 'hls' && listsChild(parent, child.url, true);
   if (child.kind === 'file') return parent.kind === 'dash' && !!parent.children?.some((rule) => matchesFoldRule(rule, child.url));
-  return listsChild(parent, child.url);
+  return listsChild(parent, child.url, exact || parent.kind !== 'hls');
 }
 
-
-/** True when `master` lists `url` as one of its variant or rendition playlists. */
-function listsChild(master: Candidate, url: string): boolean {
-  return !!master.children?.some((child) => child === manifestUrl(url) || sameStream(child, url));
+/**
+ * True when `master` lists `url` as one of its variant or rendition playlists.
+ * Unless `exact`, a playlist named like one of them but for a long number
+ * counts too: a server that names its playlists after the session gives every
+ * read of the master other names, so the ones the page's player loads are
+ * never the ones the master listed for Magpie (see sameRendition).
+ */
+function listsChild(master: Candidate, url: string, exact: boolean): boolean {
+  return !!master.children?.some((child) => child === manifestUrl(url) || sameStream(child, url) || (!exact && sameRendition(child, url)));
 }
 
 function pathOf(url: string): string {

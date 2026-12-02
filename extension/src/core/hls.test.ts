@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { liveStartIndex, parseAttributes, parseHls, type HlsMedia } from './hls';
+import { audioOnlyVariant, liveStartIndex, parseAttributes, parseHls, type HlsMedia } from './hls';
 import { detect } from './detect';
 
 describe('parseAttributes', () => {
@@ -108,6 +108,75 @@ c.ts`,
     if (p.kind !== 'media') throw new Error('not a media playlist');
     const at = Date.parse('2026-11-23T20:00:00.000Z');
     expect(p.segments.map((s) => s.date)).toEqual([undefined, at, at + 2002, at + 60_500]);
+  });
+
+  it('reads an LL-HLS playlist as its whole segments, and keeps the playlists it reports on', () => {
+    // The shape a low latency packager with separate audio serves: parts and a preload hint for the segment
+    // in progress, which has no EXTINF yet, and reports on the stream's other playlists.
+    const p = parseHls(
+      `#EXTM3U
+#EXT-X-TARGETDURATION:2
+#EXT-X-VERSION:9
+#EXT-X-SERVER-CONTROL:CAN-BLOCK-RELOAD=YES,PART-HOLD-BACK=2.32000
+#EXT-X-PART-INF:PART-TARGET=0.58000
+#EXT-X-MEDIA-SEQUENCE:6829
+#EXT-X-MAP:URI="stream_k_vo_b1200000_init.m4s"
+#EXT-X-PROGRAM-DATE-TIME:2026-12-02T16:30:47.706Z
+#EXTINF:1.00000,
+stream_k_vo_b1200000.msn6829.m4s
+#EXT-X-PROGRAM-DATE-TIME:2026-12-02T16:30:48.706Z
+#EXT-X-PART:DURATION=0.50000,INDEPENDENT=YES,URI="stream_k_vo_b1200000.msn6830.0.m4s"
+#EXT-X-PART:DURATION=0.50000,INDEPENDENT=YES,URI="stream_k_vo_b1200000.msn6830.1.m4s"
+#EXTINF:1.00000,
+stream_k_vo_b1200000.msn6830.m4s
+#EXT-X-PROGRAM-DATE-TIME:2026-12-02T16:30:49.706Z
+#EXT-X-PART:DURATION=0.50000,INDEPENDENT=YES,URI="stream_k_vo_b1200000.msn6831.0.m4s"
+#EXT-X-PRELOAD-HINT:TYPE=PART,URI="stream_k_vo_b1200000.msn6831.1.m4s"
+#EXT-X-RENDITION-REPORT:URI="chunklist_k_session27811008_vo_b500000_cmaf.m3u8",LAST-MSN=6831,LAST-PART=0
+#EXT-X-RENDITION-REPORT:URI="chunklist_k_session27811008_ao_b500000_cmaf.m3u8",LAST-MSN=6831,LAST-PART=0`,
+      'https://edge.example/llhls/app/stream/chunklist_k_session27811008_vo_b1200000_cmaf.m3u8',
+    );
+    if (p.kind !== 'media') throw new Error('not a media playlist');
+    expect(p.endList).toBe(false);
+    expect(p.container).toBe('fmp4');
+    expect(p.segments.map((s) => s.sequence)).toEqual([6829, 6830]);
+    expect(p.segments.map((s) => s.uri.split('/').pop())).toEqual(['stream_k_vo_b1200000.msn6829.m4s', 'stream_k_vo_b1200000.msn6830.m4s']);
+    expect(p.segments[1]!.date).toBe(Date.parse('2026-12-02T16:30:48.706Z'));
+    expect(p.reports).toEqual([
+      'https://edge.example/llhls/app/stream/chunklist_k_session27811008_vo_b500000_cmaf.m3u8',
+      'https://edge.example/llhls/app/stream/chunklist_k_session27811008_ao_b500000_cmaf.m3u8',
+    ]);
+  });
+
+  it('numbers the stretches between discontinuities, counting those that left a live window', () => {
+    const p = parseHls(
+      `#EXTM3U
+#EXT-X-TARGETDURATION:4
+#EXT-X-MEDIA-SEQUENCE:20
+#EXT-X-DISCONTINUITY-SEQUENCE:3
+#EXTINF:4,
+a.ts
+#EXTINF:4,
+b.ts
+#EXT-X-DISCONTINUITY
+#EXTINF:4,
+c.ts`,
+      'https://cdn.example/live/index.m3u8',
+    );
+    if (p.kind !== 'media') throw new Error('not a media playlist');
+    expect(p.segments.map((s) => s.epoch)).toEqual([3, 3, 4]);
+    // The count above the segments is not a discontinuity before the first of them.
+    expect(p.segments.map((s) => s.discontinuity)).toEqual([false, false, true]);
+  });
+});
+
+describe('audioOnlyVariant', () => {
+  it('is a variant whose codecs are all audio, and never one with a picture size or without codecs', () => {
+    expect(audioOnlyVariant({ codecs: 'mp4a.40.2' })).toBe(true);
+    expect(audioOnlyVariant({ codecs: 'ec-3, ac-3' })).toBe(true);
+    expect(audioOnlyVariant({ codecs: 'avc1.4d401f,mp4a.40.2' })).toBe(false);
+    expect(audioOnlyVariant({ codecs: 'mp4a.40.2', resolution: '1280x720' })).toBe(false);
+    expect(audioOnlyVariant({})).toBe(false);
   });
 });
 

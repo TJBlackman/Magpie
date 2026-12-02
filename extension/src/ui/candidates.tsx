@@ -66,9 +66,9 @@ function Source({ candidate, lead, rest, cue }: { candidate: Candidate; lead: st
   );
 }
 
-/** A status tag shows on the card: live, queued or running, saved, or protected. */
+/** A status tag shows on the card: live, queued or running, saved, protected, or half a stream. */
 function tagged(candidate: Candidate, job?: CardJob): boolean {
-  return !!job || !!candidate.live || !!candidate.archived || !!candidate.info?.drm;
+  return !!job || !!candidate.live || !!candidate.archived || !!candidate.info?.drm || !!candidate.tracks;
 }
 
 /** The corner of a post's frame: how many files it holds. */
@@ -118,6 +118,11 @@ function StatusTags({ candidate, job, inSheet }: { candidate: Candidate; job?: C
       {candidate.live && !job && (
         <span data-testid="live-badge" className="shrink-0">
           <LiveBadge />
+        </span>
+      )}
+      {candidate.tracks && !candidate.archived && (
+        <span data-testid="tracks-badge" className="shrink-0" title={candidate.tracks === 'video' ? 'This playlist carries video only, and Magpie has not seen one with its sound' : 'This playlist carries sound only, without a picture'}>
+          <Badge tone="warn">{candidate.tracks === 'video' ? 'No sound' : 'Audio only'}</Badge>
         </span>
       )}
       {candidate.info?.drm && !candidate.archived && (
@@ -637,7 +642,7 @@ export function QualitySheet({ candidate, thumbs, onClose, onStarted, onMissing 
           )}
           {candidate.archived && <ArchivedNote archived={candidate.archived} />}
           {inspection?.notes.filter((n) => !n.startsWith('Audio:')).map((n) => (
-            <Callout key={n} tone={/fail|cannot|can't|DRM|not hosted|nothing to save/i.test(n) ? 'warn' : 'info'} title={candidate.live && n.startsWith('Starts about') ? 'Records until you stop' : undefined}>
+            <Callout key={n} tone={/fail|cannot|can't|DRM|not hosted|nothing to save|no sound|sound only|left out/i.test(n) ? 'warn' : 'info'} title={candidate.live && n.startsWith('Starts about') ? 'Records until you stop' : undefined}>
               {n}
             </Callout>
           ))}

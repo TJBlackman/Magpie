@@ -5,6 +5,7 @@ import { availableRange, parseMpd, type DashLive, type DashManifest, type DashRe
 import { parseHls, type HlsMaster, type HlsSegment, type MediaPlaylist } from '../core/hls';
 import {
   clockOffset,
+  halves,
   initContainer,
   initState,
   isEncrypted,
@@ -14,10 +15,12 @@ import {
   mainRendition,
   missingLast,
   pairProblem,
+  pairStart,
   periodChange,
   sinkContainer,
   stitchedAd,
   supportedTiming,
+  tsProblem,
   type UsedInit,
 } from './engine';
 import { HttpError } from './fetcher';
@@ -68,16 +71,33 @@ describe('pairProblem', () => {
     expect(pairProblem(media(FMP4))).toBeNull();
   });
 
-  it('refuses live, discontinuities and a second init, saying video only', () => {
-    const live = media('#EXT-X-MAP:URI="init.mp4"\n#EXTINF:4,\ns1.m4s\n');
+  const LIVE = '#EXT-X-MAP:URI="init.mp4"\n#EXTINF:4,\ns1.m4s\n';
+
+  it('accepts a live audio playlist, alone and beside a live video', () => {
+    expect(pairProblem(media(LIVE))).toBeNull();
+    expect(pairProblem(media(LIVE), media(LIVE))).toBeNull();
+  });
+
+  it('accepts discontinuities, which the merge follows', () => {
     const broken = media('#EXT-X-MAP:URI="init.mp4"\n#EXTINF:4,\ns1.m4s\n#EXT-X-DISCONTINUITY\n#EXTINF:4,\ns2.m4s\n#EXT-X-ENDLIST\n');
-    const twoMaps = media('#EXT-X-MAP:URI="a.mp4"\n#EXTINF:4,\ns1.m4s\n#EXT-X-MAP:URI="b.mp4"\n#EXTINF:4,\ns2.m4s\n#EXT-X-ENDLIST\n');
     const tsBreak = media('#EXTINF:4,\ns1.ts\n#EXT-X-DISCONTINUITY\n#EXTINF:4,\ns2.ts\n#EXT-X-ENDLIST\n');
-    expect(pairProblem(live)).toMatch(/^Live.*video only/);
-    expect(pairProblem(media(FMP4), live)).toMatch(/^Live/);
-    expect(pairProblem(broken)).toMatch(/discontinuities.*video only/);
-    expect(pairProblem(tsBreak, media(FMP4))).toMatch(/discontinuities.*video only/);
-    expect(pairProblem(twoMaps, media(FMP4))).toMatch(/another init segment.*video only/);
+    expect(pairProblem(broken)).toBeNull();
+    expect(pairProblem(tsBreak, media(FMP4))).toBeNull();
+  });
+
+  it('refuses a live audio beside a complete video, and a complete playlist with a second init', () => {
+    const twoMaps = media('#EXT-X-MAP:URI="a.mp4"\n#EXTINF:4,\ns1.m4s\n#EXT-X-MAP:URI="b.mp4"\n#EXTINF:4,\ns2.m4s\n#EXT-X-ENDLIST\n');
+    expect(pairProblem(media(LIVE), media(FMP4))).toMatch(/video is complete and its audio rendition is still live/);
+    // The other way round is a stream in its last seconds: its audio, published ahead, has ended already.
+    expect(pairProblem(media(FMP4), media(LIVE))).toBeNull();
+    expect(pairProblem(twoMaps, media(FMP4))).toMatch(/another init segment/);
+    // A recording follows a new init as it comes, in a new part.
+    expect(pairProblem(media('#EXT-X-MAP:URI="a.mp4"\n#EXTINF:4,\ns1.m4s\n#EXT-X-MAP:URI="b.mp4"\n#EXTINF:4,\ns2.m4s\n'), media(LIVE))).toBeNull();
+  });
+
+  it('never words a problem as a video only download', () => {
+    const bare = media('#EXTINF:4,\ns1.m4s\n#EXT-X-ENDLIST\n');
+    for (const problem of [pairProblem(bare), pairProblem(media('#EXT-X-ENDLIST\n')), pairProblem(media(LIVE), media(FMP4))]) expect(problem).not.toMatch(/video only/);
   });
 
   it('accepts MPEG-TS on either side, and mixed pairs', () => {
@@ -93,13 +113,104 @@ describe('pairProblem', () => {
 
   it('refuses fMP4 segments without an init, and an empty audio playlist', () => {
     const bare = media('#EXTINF:4,\ns1.m4s\n#EXT-X-ENDLIST\n');
-    expect(pairProblem(bare)).toMatch(/no init segment.*video only/);
-    expect(pairProblem(media(FMP4), bare)).toMatch(/no init segment.*video only/);
-    expect(pairProblem(media('#EXT-X-ENDLIST\n'))).toMatch(/no segments.*video only/);
+    expect(pairProblem(bare)).toMatch(/no init segment/);
+    expect(pairProblem(media(FMP4), bare)).toMatch(/no init segment/);
+    expect(pairProblem(media('#EXT-X-ENDLIST\n'))).toMatch(/no segments/);
   });
 
   it('ignores a discontinuity before the first segment', () => {
     expect(pairProblem(media(`#EXT-X-DISCONTINUITY\n${FMP4}`))).toBeNull();
+  });
+});
+
+describe('pairStart', () => {
+  const at = Date.parse('2026-12-02T16:30:00Z');
+  /** A live window of `count` segments of `dur` seconds numbered from `first`, dated from `date` when given. */
+  const live = (first: number, count: number, dur: number, date?: number): MediaPlaylist =>
+    media(
+      `#EXT-X-MEDIA-SEQUENCE:${first}\n${date === undefined ? '' : `#EXT-X-PROGRAM-DATE-TIME:${new Date(date).toISOString()}\n`}${Array.from({ length: count }, (_, i) => `#EXTINF:${dur},\n${first + i}.m4s\n`).join('')}`,
+    );
+
+  it('starts the audio at the segment playing when the video starts, by their dates', () => {
+    // 40 one second video segments from 6803; the audio is numbered alike but dated 23 ms later, as a real stream has it.
+    const start = pairStart(live(6803, 40, 1, at), live(6803, 40, 1, at + 23), 30);
+    // 30 s back from the end of the window is segment 6813; the audio segment before it is still playing then.
+    expect(start.video).toEqual({ next: 6813, at: expect.closeTo(0.977, 3) });
+    expect(start.audio).toEqual({ next: 6812, at: 0 });
+  });
+
+  it('lines up by the dates whatever the numbering and the segment lengths', () => {
+    // 2 s audio segments numbered from 10, starting 4 s before the video window.
+    const start = pairStart(live(500, 10, 1, at), live(10, 8, 2, at - 4000), 30);
+    expect(start.video.next).toBe(500);
+    // The video starts at `at`: the audio segment from at-0 s is number 12.
+    expect(start.audio).toEqual({ next: 12, at: 0 });
+    expect(start.video.at).toBe(0);
+  });
+
+  it('starts the video where the audio reaches back to, when the audio is published ahead of it', () => {
+    // Both windows are 28 s. The audio's began, and ends, 4.07 s after the video's, as a real stream has it.
+    const start = pairStart(live(12690, 28, 1, at), live(12690, 28, 1, at + 4070), 30);
+    // The first four video segments end before the audio begins. The fifth is playing then.
+    expect(start.video).toEqual({ next: 12694, at: 0 });
+    expect(start.audio).toEqual({ next: 12690, at: expect.closeTo(0.07, 3) });
+  });
+
+  it('without dates, starts each side as far from the end of its window', () => {
+    // Video keeps 12 s, audio 20 s: 12 s from the end of the audio is its segment 104.
+    const start = pairStart(live(7, 3, 4), live(100, 5, 4), 30);
+    expect(start.video).toEqual({ next: 7, at: 0 });
+    expect(start.audio).toEqual({ next: 102, at: 0 });
+  });
+
+  it('waits for the next segment of a side that lists nothing to start with', () => {
+    const start = pairStart(live(7, 3, 4, at), live(100, 2, 4, at - 60_000), 30);
+    expect(start.video.next).toBe(7);
+    expect(start.audio.next).toBe(102);
+  });
+});
+
+describe('halves', () => {
+  const V = 'https://cdn.example/s/chunklist_vo.m3u8';
+  const A = 'https://cdn.example/s/chunklist_ao.m3u8';
+  const at = Date.parse('2026-12-02T16:30:00Z');
+  const live = (date?: number, extra = '') => media(`${date === undefined ? '' : `#EXT-X-PROGRAM-DATE-TIME:${new Date(date).toISOString()}\n`}#EXT-X-MAP:URI="init.mp4"\n#EXTINF:4,\ns1.m4s\n#EXTINF:4,\ns2.m4s\n${extra}`);
+
+  it('pairs playlists one of which reports on the other, wherever they are', () => {
+    const video = live(undefined, '#EXT-X-RENDITION-REPORT:URI="https://other.example/a/ao.m3u8",LAST-MSN=2,LAST-PART=0\n');
+    expect(halves(video, V, live(), 'https://other.example/a/ao.m3u8?_HLS_msn=3', false)).toBe(true);
+  });
+
+  it('pairs live playlists of one directory whose windows end at the same moment, and no others', () => {
+    expect(halves(live(at), V, live(at + 30), A, false)).toBe(true);
+    // A snapshot from a minute ago is another stream, or stale.
+    expect(halves(live(at), V, live(at - 60_000), A, false)).toBe(false);
+    // Another directory is another stream, unless the tab has nothing else to pair.
+    expect(halves(live(at), V, live(at), 'https://cdn.example/other/ao.m3u8', false)).toBe(false);
+    expect(halves(live(at), V, live(at), 'https://cdn.example/other/ao.m3u8', true)).toBe(true);
+  });
+
+  it('pairs complete playlists that are equally long, and never a live one with a complete one', () => {
+    expect(halves(media(FMP4), V, media(FMP4), A, false)).toBe(true);
+    expect(halves(media(FMP4), V, media(`#EXT-X-MAP:URI="init.mp4"\n${'#EXTINF:4,\ns.m4s\n'.repeat(9)}#EXT-X-ENDLIST\n`), A, false)).toBe(false);
+    expect(halves(live(at), V, media(FMP4), A, false)).toBe(false);
+  });
+});
+
+describe('tsProblem', () => {
+  it('passes what mux.js reads: H.264 and AAC, with or without metadata, and a stream with one track only', () => {
+    expect(tsProblem([0x1b, 0x0f])).toBeNull();
+    expect(tsProblem([0x1b, 0x0f, 0x15])).toBeNull();
+    expect(tsProblem([0x1b])).toBeNull();
+    expect(tsProblem([0x0f])).toBeNull();
+    // A second audio track mux.js cannot read is no loss while the AAC one is there.
+    expect(tsProblem([0x1b, 0x0f, 0x81])).toBeNull();
+  });
+
+  it('refuses a stream that would come out as half of itself', () => {
+    expect(tsProblem([0x24, 0x0f])).toMatch(/video is HEVC in MPEG-TS.*no picture/);
+    expect(tsProblem([0x1b, 0x81])).toMatch(/audio is Dolby Digital in MPEG-TS.*does not save a video without its sound/);
+    expect(tsProblem([0x1b, 0x03])).toMatch(/audio is MPEG audio \(MP3\)/);
   });
 });
 

@@ -67,9 +67,42 @@ export function manifestUrl(url: string): string {
   }
 }
 
-/** Timestamps, counters, cache busters and session tokens: values that change between reloads of one stream. */
+/**
+ * Timestamps, counters, cache busters and session tokens: values that change
+ * between reloads of one stream. A long decimal fraction is a cache buster
+ * too, what `Math.random()` gives (`?nc=0.7340912345`).
+ */
 function volatile(value: string): boolean {
-  return /^\d{6,}$/.test(value) || (value.length >= 16 && /\d/.test(value) && /[a-z]/i.test(value));
+  return /^\d{6,}$/.test(value) || /^\d?\.\d{6,}$/.test(value) || (value.length >= 16 && /\d/.test(value) && /[a-z]/i.test(value));
+}
+
+/** A URL's origin and directory, and its file name with every run of five or more digits replaced by `#`. */
+function renditionShape(url: string): { dir: string; name: string } | null {
+  try {
+    const u = new URL(url);
+    const cut = u.pathname.lastIndexOf('/') + 1;
+    return { dir: u.origin + u.pathname.slice(0, cut), name: u.pathname.slice(cut).replace(/\d{5,}/g, '#') };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * True when two playlist URLs name renditions of one stream under names that
+ * differ only in long numbers: the same directory, and file names that are
+ * equal once every run of five or more digits is masked. Some servers name a
+ * master's playlists after the session that asked, so each read of the master
+ * lists other names than the page's player is loading
+ * (`chunklist_w1502839472_b2000000.m3u8`, `chunklist_k_session76359142_vo_b1200000_cmaf.m3u8`).
+ * The bitrate is masked with the session, so any rendition of the stream
+ * matches any other: enough to tell that a playlist belongs to a master, not
+ * which quality it is. False for two URLs without such a number, which name
+ * what they say.
+ */
+export function sameRendition(a: string, b: string): boolean {
+  const x = renditionShape(a);
+  const y = renditionShape(b);
+  return !!x && !!y && x.dir === y.dir && x.name === y.name && x.name.includes('#');
 }
 
 /**

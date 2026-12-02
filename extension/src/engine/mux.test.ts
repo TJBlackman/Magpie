@@ -2,7 +2,7 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
-import { box, boxes, joinInits, mergeSink, patchDurations, placeFragment, renumberTrack, renumberTracks, startOf, Timeline, trackHandlers, trackTimescales, tsSink, tsTrackProducer, type Box } from './mux';
+import { box, boxes, joinInits, mergeSink, patchDurations, placeFragment, renumberTrack, renumberTracks, startOf, Timeline, trackHandlers, trackTimescales, tsSink, tsStreamTypes, tsTrackProducer, type Box } from './mux';
 function concat(...parts: Uint8Array[]): Uint8Array {
   const out = new Uint8Array(parts.reduce((a, p) => a + p.length, 0));
   let o = 0;
@@ -18,6 +18,32 @@ function u32(...vals: number[]): Uint8Array {
   vals.forEach((v, i) => dv.setUint32(i * 4, v));
   return out;
 }
+
+describe('tsStreamTypes', () => {
+  /** One 188 byte packet on `pid` that starts a section with `body` after its 3 byte header (CRC left as zeros). */
+  const packet = (pid: number, tableId: number, body: number[]) => {
+    const out = new Uint8Array(188).fill(0xff);
+    const length = body.length + 4;
+    out.set([0x47, 0x40 | (pid >> 8), pid & 0xff, 0x10, 0x00, tableId, 0xb0 | (length >> 8), length & 0xff, ...body, 0, 0, 0, 0], 0);
+    return out;
+  };
+  // PAT: transport stream id, version, section numbers, then program 1 on PID 0x1000.
+  const pat = packet(0, 0x00, [0x00, 0x01, 0xc1, 0x00, 0x00, 0x00, 0x01, 0xf0, 0x00]);
+  // PMT: program 1, version, section numbers, PCR PID, no program info, then one entry per stream: type, PID, no descriptors.
+  const pmt = (...types: number[]) => packet(0x1000, 0x02, [0x00, 0x01, 0xc1, 0x00, 0x00, 0xe1, 0x00, 0xf0, 0x00, ...types.flatMap((t, i) => [t, 0xe1, i, 0xf0, 0x00])]);
+  const join = (...parts: Uint8Array[]) => new Uint8Array(parts.flatMap((p) => [...p]));
+
+  it('lists the stream types of the program map', () => {
+    expect(tsStreamTypes(join(pat, pmt(0x1b, 0x0f)))).toEqual([0x1b, 0x0f]);
+    expect(tsStreamTypes(join(pat, pmt(0x24, 0x81, 0x15)))).toEqual([0x24, 0x81, 0x15]);
+  });
+
+  it('is null without a program map, and for bytes that are not MPEG-TS', () => {
+    expect(tsStreamTypes(pat)).toBeNull();
+    expect(tsStreamTypes(new Uint8Array(400))).toBeNull();
+    expect(tsStreamTypes(new Uint8Array(0))).toBeNull();
+  });
+});
 
 describe('patchDurations', () => {
   it('rewrites mvhd, tkhd and mdhd durations using their timescales', () => {

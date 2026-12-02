@@ -1,4 +1,5 @@
-import { liveStartIndex, parseHls, variantLabel, type ByteRange, type HlsRendition, type HlsSegment, type HlsVariant, type MediaPlaylist } from '../core/hls';
+import { audioOnlyVariant, liveStartIndex, parseHls, variantLabel, type ByteRange, type HlsRendition, type HlsSegment, type HlsVariant, type MediaPlaylist } from '../core/hls';
+import { manifestUrl, sameStream } from '../core/detect';
 import { availableRange, chooseAudio, parseMpd, utcTimingTime, videoLabel, type DashLive, type DashManifest, type DashRepresentation, type DashUtcTiming } from '../core/dash';
 import { fmtDuration, languageName } from '../core/format';
 import { segmentsFromSidx } from '../core/sidx';
@@ -10,7 +11,7 @@ import { decryptSegment } from './crypto';
 import { mp4Duration } from './duration';
 import { fetchBytes, fetchRange, fetchText, HttpError, orderedPool, RangeIgnoredError } from './fetcher';
 import { Merger, mergePass, PARALLEL, SIDES, WINDOW, type Container, type PassSide } from './merge';
-import { boxes, passthroughSink, patchDurations, sniffContainer, tsSink, type Side, type Sink, type Write } from './mux';
+import { boxes, passthroughSink, patchDurations, sniffContainer, trackHandlers, tsSink, tsStreamTypes, type Side, type Sink, type Write } from './mux';
 import type { Platform } from './platform';
 import { OutputFile } from './store';
 import { FILE_SAMPLE, SEGMENT_CAP, THUMB_TIMEOUT, fetchPrefix, frameFromMp4 } from './thumbnail';
@@ -34,14 +35,18 @@ const LIVE_MAX_FAILURES = 6;
  * `relocateMs`; and a playlist that answers without anything new for
  * `staleMs`, or three target durations if longer, is looked past the same way,
  * since the page may have moved on to another address. A dropped connection
- * or a VPN reconnecting takes well under `silentMs`.
+ * or a VPN reconnecting takes well under `silentMs`. `holdMs`, or three target
+ * durations if longer, is how long one side of a video and audio pair waits
+ * at a change of clock (an EXT-X-DISCONTINUITY) for the other side to reach
+ * its own, so that both carry on together.
  */
 export interface LiveTiming {
   silentMs: number;
   relocateMs: number;
   staleMs: number;
+  holdMs: number;
 }
-const LIVE_TIMING: LiveTiming = { silentMs: 120_000, relocateMs: 10_000, staleMs: 30_000 };
+const LIVE_TIMING: LiveTiming = { silentMs: 120_000, relocateMs: 10_000, staleMs: 30_000, holdMs: 4000 };
 /**
  * A live DASH side that loads nothing ends the recording only once this much
  * wall clock has passed too, and this many of its segment durations. Passes
@@ -61,6 +66,8 @@ const MPD_RELOAD_MAX = 10;
 /** How long inspecting a live MPD waits for its UTCTiming time server before it trusts the local clock. */
 const CLOCK_TIMEOUT = 3000;
 const MAX_INSPECTIONS = 100;
+/** How many playlists of a tab an inspection reads again while it looks for the other half of a stream (see Engine.pairLone). */
+const MAX_HALVES = 4;
 /**
  * How long an inspection is trusted, in milliseconds. Signed segment URLs
  * expire and a manifest can be replaced, so start() inspects again past this
@@ -76,17 +83,22 @@ const INSPECTION_MAX_AGE = 10 * 60 * 1000;
 const MEMORY_PART_BYTES = 2 * 1024 ** 3;
 const PART_NOTE = 'Firefox private windows keep recordings in memory, so this one is saved in parts of 2 GB as it goes.';
 
-// Why a separate audio track is not merged. Each says what the download holds instead.
-const AUDIO_LIVE = 'Live streams with separate audio record video only.';
-const AUDIO_MASTER = 'The audio rendition points at another master playlist; video only.';
-const audioUnreadable = (e: unknown) => `The audio rendition could not be read (${describe(e)}); video only.`;
-const AUDIO_EMPTY = 'The audio rendition lists no segments, so it is not merged; video only.';
-const AUDIO_NO_INIT = 'The stream names fMP4 segments but no init segment, so its separate audio is not merged; video only.';
-const AUDIO_DISCONTINUITY = 'The stream has discontinuities (usually ad breaks), so its separate audio is not merged; video only.';
-const AUDIO_NEW_INIT = 'The stream switches to another init segment partway through, so its separate audio is not merged; video only.';
+// Why a stream's separate audio cannot be merged into the file. A video without its sound is no use to anyone, so
+// such a stream is refused with the reason (see noSound) and never saved as video alone.
+const AUDIO_MASTER = 'The audio rendition points at another master playlist, so it cannot be merged.';
+const audioUnreadable = (e: unknown) => `The audio rendition could not be read (${describe(e)}).`;
+const AUDIO_EMPTY = 'The audio rendition lists no segments.';
+const AUDIO_NO_INIT = 'The stream names fMP4 segments but no init segment, so its separate audio cannot be merged.';
+const AUDIO_NEW_INIT = 'The stream switches to another init segment partway through, so its separate audio cannot be merged.';
+const AUDIO_OTHER_KIND = 'The video is complete and its audio rendition is still live, so they cannot be merged.';
+const NO_SOUND = 'Magpie does not save a video without its sound.';
+const noSound = (problem: string) => `${problem} ${NO_SOUND}`;
+// A media playlist seen without its master that carries one track only.
+const VIDEO_ALONE = 'This playlist carries video only, and no playlist with its sound has shown up on the page. The file will have no sound unless the stream is silent anyway.';
+const AUDIO_ALONE = 'This playlist carries sound only, without a picture.';
 const DRM_MPD = 'The site locks this video with DRM, so Magpie can\'t save it.';
 const DRM_INIT = 'The site locks this video with DRM (its first segment is encrypted), so Magpie can\'t save it.';
-const DASH_NO_AUDIO = 'No audio representation in the MPD can be used (see above), so the download is video only.';
+const DASH_NO_AUDIO = 'No audio representation in the MPD can be used (see above).';
 // Live DASH: what cannot be recorded.
 const LIVE_SEGMENT_BASE = 'This live MPD addresses its media with SegmentBase, which Magpie cannot record.';
 const liveTs = (side: 'video' | 'audio') => `This live MPD serves its ${side} as MPEG-TS segments, which Magpie does not record yet.`;
@@ -102,6 +114,10 @@ const liveEnded = (why: string) => `${why}, so the recording ended there.`;
 const nothingRecorded = (why: string | undefined) => (why ? `${why} before anything was recorded.` : 'No segments were recorded.');
 const LIVE_GAP = 'Some seconds are missing: segments left the live window before they could be fetched.';
 const LIVE_MOVED = 'The stream moved to a new address during the recording, and the recording followed it. A few seconds may be missing there.';
+const LIVE_RESTARTED = 'The stream restarted during the recording.';
+const LIVE_NEW_PART = 'The stream changed its format during the recording, so the recording carries on in a new part.';
+const LIVE_AUDIO_SILENT = "The stream's sound stopped answering";
+const LIVE_VIDEO_SILENT = "The stream's picture stopped answering";
 
 /** Where a live recording writes, and how it starts a new part. */
 interface LiveOutput {
@@ -149,6 +165,16 @@ export interface Track {
    * 410 there is skipped instead of failing the job (see missingLast).
    */
   lastOptional?: boolean;
+}
+
+/** What a merge of a video and a separate audio stream writes with (see Engine.pairRig). */
+interface PairRig {
+  merger: Merger;
+  containers: Record<Side, Container>;
+  /** An MPEG-TS side's init (its PAT and PMT), which goes in front of each of its segments. */
+  prefix: Record<Side, Uint8Array | null>;
+  /** The init segment each side was set up with, where it lists one. */
+  used: Partial<Record<Side, UsedInit>>;
 }
 
 /** What a DASH variant downloads, resolved at inspect time so run() never reads the MPD as a playlist. */
@@ -223,6 +249,8 @@ interface Inspected {
   at: number;
   /** A media playlist inspected directly, not through a master. */
   media?: MediaPlaylist;
+  /** For such a playlist: the one track it carries, when it carries only one (see loneTracks). */
+  tracks?: 'video' | 'audio';
   /** DASH: the MPD to read the variants' plans from again (see dashPlan). */
   dash?: DashSource;
 }
@@ -445,14 +473,20 @@ export class Engine {
       const notes: string[] = [];
       let variants: Variant[];
       let length: Promise<number | undefined> = Promise.resolve(undefined);
+      /** A master whose audio rendition has no end: a live stream, whatever the page's reloads say. */
+      let liveAudio = false;
       if (playlist.kind === 'master') {
-        const sorted = [...playlist.variants].sort((a, b) => (b.bandwidth ?? 0) - (a.bandwidth ?? 0));
+        const all = [...playlist.variants].sort((a, b) => (b.bandwidth ?? 0) - (a.bandwidth ?? 0));
+        // A variant that is the stream's sound alone, listed beside the video ones for poor connections, is
+        // never what a video download wants. A master of nothing else is an audio stream.
+        const soundOnly = all.length > 0 && all.every(audioOnlyVariant);
+        const sorted = soundOnly ? all : all.filter((v) => !audioOnlyVariant(v));
         // The length, for size estimates in the sheet: every rendition is as long as the others, so the
         // cheapest one is read, alongside the audio. A failure only leaves the length unknown.
         const cheapest = sorted[sorted.length - 1];
         if (cheapest && !candidate.live) length = mediaLength(cheapest.uri, allow, signal);
         // Each distinct audio playlist is read once, to tell whether it can be merged.
-        const verdicts = new Map<string, Promise<string | null>>();
+        const verdicts = new Map<string, ReturnType<typeof audioVerdict>>();
         const verdict = (uri: string) => {
           let p = verdicts.get(uri);
           if (!p) {
@@ -462,39 +496,43 @@ export class Engine {
           return p;
         };
         const found = await Promise.all(
-          sorted.map(async (v, i): Promise<{ variant: Variant; note?: string }> => {
+          sorted.map(async (v, i): Promise<{ variant: Variant; note?: string; problem?: string; live?: boolean }> => {
             const variant: Variant = { id: `v${i}`, label: variantLabel(v), uri: v.uri, bandwidth: v.bandwidth, resolution: v.resolution, codecs: v.codecs };
+            if (soundOnly) variant.audioOnly = true;
             const group = v.audio ? playlist.renditions.filter((r) => r.type === 'AUDIO' && r.groupId === v.audio) : [];
             const audio = mainRendition(group);
             // No URI: the main audio is in the variant's own segments, and renditions with a URI are other languages.
-            if (!audio?.uri) return { variant };
+            if (!audio?.uri || soundOnly) return { variant };
             variant.audioGroup = audio.groupId;
             // Read even when the candidate looks live: that comes from counting reloads, and a page that
-            // fetches a VOD master twice would otherwise save video only. A live audio playlist says so itself.
-            const problem = await verdict(audio.uri);
-            if (problem) return { variant, note: problem };
+            // fetches a VOD master twice is not live. A live audio playlist says so itself, and is recorded
+            // beside the video.
+            const { problem, live } = await verdict(audio.uri);
+            if (problem) return { variant, problem };
             // NAME, else the language by name (see parseHls): "+ English", never "+ en".
             const name = audio.name || 'audio';
             variant.label = `${variant.label} + ${name}`;
             variant.audioUri = audio.uri;
             variant.audioLabel = name;
-            return { variant, note: group.length > 1 ? `Audio: ${name}, the stream's default track.` : undefined };
+            return { variant, live, note: group.length > 1 ? `Audio: ${name}, the stream's default track.` : undefined };
           }),
         );
-        variants = found.map((f) => f.variant);
+        // A quality whose sound cannot be merged is not offered: the file would be a video without sound.
+        const problems = [...new Set(found.flatMap((f) => (f.problem ? [f.problem] : [])))];
+        variants = found.filter((f) => !f.problem).map((f) => f.variant);
+        if (all.length === 0) return err('Master playlist has no variants.');
+        if (variants.length === 0) return err(noSound(problems.join(' ')));
+        for (const problem of problems) notes.push(`${problem} The qualities that use it are left out.`);
         for (const { note } of found) if (note && !notes.includes(note)) notes.push(note);
-        if (variants.length === 0) return err('Master playlist has no variants.');
-        if (candidate.live || found.some((f) => f.note === AUDIO_LIVE)) notes.push(LIVE_NOTE);
+        liveAudio = found.some((f) => f.live);
+        if (candidate.live || liveAudio) notes.push(LIVE_NOTE);
       } else {
-        variants = [
-          {
-            id: 'v0',
-            label: playlist.endList
-              ? `${playlist.segments.length} segments · ${fmtDuration(playlist.totalDuration)} · ${playlist.container}`
-              : `Live · ${playlist.container}`,
-            uri: candidate.url,
-          },
-        ];
+        const variant: Variant = {
+          id: 'v0',
+          label: playlist.endList ? `${playlist.segments.length} segments · ${fmtDuration(playlist.totalDuration)} · ${playlist.container}` : `Live · ${playlist.container}`,
+          uri: candidate.url,
+        };
+        variants = [variant];
         if (!playlist.endList) notes.push(LIVE_NOTE);
         if (playlist.segments.some((s) => s.key.method !== 'NONE' && s.key.method !== 'AES-128')) {
           notes.push(`Uses ${playlist.segments[0]!.key.method}, which looks like DRM. Download will fail.`);
@@ -508,15 +546,59 @@ export class Engine {
               variants,
               notes,
               children: [...playlist.variants.map((v) => v.uri), ...playlist.renditions.flatMap((r) => (r.uri ? [r.uri] : []))],
+              ...(liveAudio ? { live: true } : {}),
             }
           : { candidateId: candidate.id, kind: 'hls', variants, notes, live: !playlist.endList, ...(playlist.endList ? { duration: playlist.totalDuration } : {}) };
+      // A media playlist on its own may be half a stream: the video of one whose sound is in another playlist, or that sound.
+      const tracks = playlist.kind === 'media' ? await loneTracks(playlist, allow, signal) : undefined;
+      if (playlist.kind === 'media' && tracks) await this.pairLone(candidate, playlist, tracks, inspection, allow, signal);
       const seconds = await length;
       if (seconds) inspection.duration = seconds;
-      this.keepInspection(candidate.id, { candidate, inspection, media: playlist.kind === 'media' ? playlist : undefined });
+      this.keepInspection(candidate.id, { candidate, inspection, media: playlist.kind === 'media' ? playlist : undefined, tracks });
       return ok(inspection);
     } catch (e) {
       return err(describe(e));
     }
+  }
+
+  /**
+   * A media playlist that carries one track only is half a stream when the
+   * page never showed a master that lists both: its player still loads the
+   * other half, which gets a row of its own. Here the two find each other
+   * among the playlists inspected for the same tab, so the video row saves
+   * both and the audio row folds under it (Inspection.pairedWith). Each
+   * possible other half is read again first, since what its inspection kept
+   * of a live playlist is old by now (see halves). A half without its other
+   * says so in its notes.
+   */
+  private async pairLone(candidate: Candidate, playlist: MediaPlaylist, tracks: 'video' | 'audio', inspection: Inspection, allow: (uri: string) => Promise<void>, signal: AbortSignal): Promise<void> {
+    const want = tracks === 'video' ? 'audio' : 'video';
+    // A playlist already under a master is that master's to save.
+    const others = candidate.parentId
+      ? []
+      : [...this.inspections.values()]
+          .filter((e) => e.candidate.id !== candidate.id && e.candidate.tabId === candidate.tabId && e.candidate.kind === 'hls' && !!e.media && e.tracks === want && originOf(e.candidate.url) === originOf(candidate.url))
+          .sort((a, b) => b.at - a.at)
+          .slice(0, MAX_HALVES);
+    const matches: Inspected[] = [];
+    for (const other of others) {
+      const fresh = await readMedia(other.candidate.url, allow, signal);
+      if (!fresh) continue;
+      const pair = tracks === 'video' ? halves(playlist, candidate.url, fresh, other.candidate.url, others.length === 1) : halves(fresh, other.candidate.url, playlist, candidate.url, others.length === 1);
+      if (pair) matches.push(other);
+    }
+    if (tracks === 'video') {
+      if (matches[0]) return withAudio(inspection, matches[0].candidate.url);
+      inspection.tracks = 'video';
+      inspection.notes.push(VIDEO_ALONE);
+      return;
+    }
+    inspection.tracks = 'audio';
+    inspection.variants[0]!.audioOnly = true;
+    if (!matches.length) return void inspection.notes.push(AUDIO_ALONE);
+    // Every quality of the video the page has loaded takes this sound.
+    for (const video of matches) withAudio(video.inspection, candidate.url);
+    inspection.pairedWith = matches[0]!.candidate.id;
   }
 
   /**
@@ -599,7 +681,8 @@ export class Engine {
       for (const { why, reps } of failed.values()) notes.push(leftOut(reps, why));
     }
     if (audioOnly ? !audio.length : !video.length) throw new Error(notes.join(' ') || 'No representation in the MPD can be downloaded.');
-    if (!audioOnly && manifest.audio.length && !audio.length) notes.push(DASH_NO_AUDIO);
+    // The MPD has sound and none of it can be used: a video without it is not what was asked for.
+    if (!audioOnly && manifest.audio.length && !audio.length) throw new Error(noSound([...notes, DASH_NO_AUDIO].join(' ')));
 
     // The merged audio, or the first variant of an audio only MPD.
     const chosen = chooseAudio({ ...manifest, audio });
@@ -812,18 +895,20 @@ export class Engine {
           if (parsed.kind !== 'media') throw new Error('Variant pointed at another master playlist');
           media = parsed;
         }
+        // A stream whose sound is in a playlist of its own is saved with it, or not at all.
+        const audio = variant.audioUri ? await this.audioPlaylist(variant.audioUri, media, candidate, signal) : null;
         if (!media.endList) {
           job.live = true;
           job.filename = withTimestamp(job.filename, new Date());
           job.state = 'downloading';
           this.pump();
-          await this.recordLive(variant, media, liveOutput, write, job, candidate, signal, stop);
+          if (audio) await this.recordLivePair(variant, { video: media, audio }, liveOutput, write, job, candidate, signal, stop);
+          else await this.recordLive(variant, media, liveOutput, write, job, candidate, signal, stop);
           secs = job.duration;
         } else {
           if (media.segments.length === 0) throw new Error('Playlist has no segments');
           await this.platform.setHeaderRule(new URL(media.segments[0]!.uri).host, candidate.referer || candidate.pageUrl, originOf(candidate.pageUrl));
           job.segmentsTotal = media.segments.length;
-          const audio = variant.audioUri ? await this.audioPlaylist(variant.audioUri, media, job, candidate, signal) : null;
           job.state = 'downloading';
           this.emit();
           if (audio) {
@@ -879,14 +964,13 @@ export class Engine {
   }
 
   /**
-   * The audio rendition playlist to merge with `video`, or null when the pair
-   * cannot be merged: the job's note then says why, in the words inspect uses,
-   * and the file is video only. A playlist that fails to load is one of those
-   * cases, as it is at inspect, not a reason to fail the job.
+   * The audio rendition playlist to merge with `video`. When the pair cannot
+   * be merged, or the playlist does not load, the job fails with the reason,
+   * in the words inspect uses: a video without its sound is never saved.
    */
-  private async audioPlaylist(uri: string, video: MediaPlaylist, job: Job, candidate: Candidate, signal: AbortSignal): Promise<MediaPlaylist | null> {
+  private async audioPlaylist(uri: string, video: MediaPlaylist, candidate: Candidate, signal: AbortSignal): Promise<MediaPlaylist> {
     const { media, problem } = await readAudio(uri, this.hostRules(candidate), signal, video);
-    if (problem) job.note = problem;
+    if (!media) throw new Error(noSound(problem ?? AUDIO_EMPTY));
     return media;
   }
 
@@ -994,79 +1078,546 @@ export class Engine {
   }
 
   /**
+   * What a merge of a video and a separate audio stream writes with: the
+   * Merger, set up with each side's container and init segment. An fMP4 init
+   * goes into the joined init. An MPEG-TS one (a DASH Initialization or an HLS
+   * EXT-X-MAP holding the PAT and PMT) goes in front of every segment. The
+   * init's bytes tell which it is (see initContainer).
+   */
+  private async pairRig(sides: Record<Side, { container: Container; map: InitRef | null }>, write: Write, durationSec: number, candidate: Candidate, signal: AbortSignal): Promise<PairRig> {
+    const allow = this.hostRules(candidate);
+    const [videoInit, audioInit] = await Promise.all(
+      SIDES.map(async (side) => {
+        const map = sides[side].map;
+        if (!map) return null;
+        await allow(map.uri);
+        return fetchBytes(map.uri, { signal, byteRange: map.byteRange });
+      }),
+    );
+    const fetched: Record<Side, Uint8Array | null> = { video: videoInit ?? null, audio: audioInit ?? null };
+    const containers = {} as Record<Side, Container>;
+    const inits: Partial<Record<Side, Uint8Array>> = {};
+    const used: Partial<Record<Side, UsedInit>> = {};
+    for (const side of SIDES) {
+      const init = fetched[side];
+      containers[side] = initContainer(init, sides[side].container);
+      if (init) used[side] = { key: mapKey(sides[side].map!), bytes: init };
+      if (containers[side] !== 'fmp4') continue;
+      if (!init) throw new Error(`The ${side} has no init segment, so it cannot be merged`);
+      if (isEncrypted(init)) throw new Error(DRM_INIT);
+      inits[side] = init;
+    }
+    return {
+      merger: new Merger(write, durationSec, containers, inits),
+      containers,
+      prefix: { video: containers.video === 'ts' ? fetched.video : null, audio: containers.audio === 'ts' ? fetched.audio : null },
+      used,
+    };
+  }
+
+  /**
    * Download a video and a separate audio stream into one file. Each side is
    * fMP4 with one init segment, or MPEG-TS, which goes through a
    * tsTrackProducer of its own (see Merger); mixed pairs work the same way.
    * Each side has its own pool, and fragments go out by playlist time (see
-   * mergePass). Progress counts video segments only; audio is a few percent of
-   * the bytes. Returns the seconds of video saved and the init written at
-   * offset 0.
+   * mergePass). After an EXT-X-DISCONTINUITY the file carries on at the
+   * playlist time, as a player plays it (see Merger.cut). Progress counts
+   * video segments only; audio is a few percent of the bytes. Returns the
+   * seconds of video saved and the init written at offset 0.
    */
   private async downloadPair(video: Track, audio: Track, write: Write, job: Job, candidate: Candidate, signal: AbortSignal): Promise<{ duration: number; init: Uint8Array | null }> {
     const tracks: Record<Side, Track> = { video, audio };
-    const containers = {} as Record<Side, Container>;
+    const listed = {} as Record<Side, Container>;
     for (const side of SIDES) {
       const segs = tracks[side].media.segments;
       if (!segs.length) throw new Error(`The ${side} playlist has no segments`);
-      containers[side] = pairContainer(tracks[side].media);
-      if (containers[side] === 'fmp4' && segs.some((s) => !s.map)) throw new Error(`The ${side} has no init segment, so it cannot be merged`);
+      listed[side] = pairContainer(tracks[side].media);
+      if (listed[side] === 'fmp4' && segs.some((s) => !s.map)) throw new Error(`The ${side} has no init segment, so it cannot be merged`);
       // The joined init is written once, at the start of the file.
       if (initKeys(segs).size > 1) throw new Error(`The ${side} switches to another init segment partway through, which a merged file cannot follow`);
     }
     await this.allowTracks(candidate, [video, audio]);
-    // An fMP4 init goes into the joined init. An MPEG-TS one (a DASH Initialization or an HLS EXT-X-MAP holding the
-    // PAT and PMT) goes in front of every segment. The init's bytes tell which it is (see initContainer).
-    const [videoInit, audioInit] = await Promise.all(
-      SIDES.map((side) => {
-        const map = tracks[side].media.segments[0]!.map;
-        return map ? fetchBytes(map.uri, { signal, byteRange: map.byteRange }) : null;
-      }),
+    const { merger, prefix } = await this.pairRig(
+      { video: { container: listed.video, map: video.media.segments[0]!.map }, audio: { container: listed.audio, map: audio.media.segments[0]!.map } },
+      write,
+      video.media.totalDuration,
+      candidate,
+      signal,
     );
-    const fetched: Record<Side, Uint8Array | null> = { video: videoInit ?? null, audio: audioInit ?? null };
-    const inits: Partial<Record<Side, Uint8Array>> = {};
-    for (const side of SIDES) {
-      containers[side] = initContainer(fetched[side], containers[side]);
-      if (containers[side] !== 'fmp4') continue;
-      if (isEncrypted(fetched[side]!)) throw new Error(DRM_INIT);
-      inits[side] = fetched[side]!;
-    }
-    const merger = new Merger(write, video.media.totalDuration, containers, inits);
-
-    const side = (s: Side): PassSide => {
-      const t = tracks[s];
-      const prefix = containers[s] === 'ts' ? fetched[s] : null;
-      return {
-        segments: t.media.segments,
-        fetch: async (i, sig) => {
-          const seg = t.media.segments[i]!;
-          try {
-            const raw = await fetchBytes(seg.uri, { signal: sig, byteRange: seg.byteRange });
-            const data = await decryptSegment(raw, seg.key, seg.sequence, sig);
-            return prefix ? joinBytes(prefix, data) : data;
-          } catch (e) {
-            if (missingLast(t, i, e)) return null;
-            throw e;
-          }
-        },
-      };
-    };
+    const fetch = (s: Side) => pairFetch(tracks[s].media.segments, prefix[s], (i, e) => missingLast(tracks[s], i, e));
     let duration = video.media.totalDuration;
-    await mergePass(merger, { video: side('video'), audio: side('audio') }, signal, {
-      after: (s, index, pushed) => {
-        if (s === 'video') {
-          if (pushed) job.segmentsDone = index + 1;
-          else {
-            job.segmentsTotal--;
-            duration -= video.media.segments[index]!.duration;
-          }
+    const after = (s: Side, index: number, pushed: boolean) => {
+      if (s === 'video') {
+        if (pushed) job.segmentsDone = index + 1;
+        else {
+          job.segmentsTotal--;
+          duration -= video.media.segments[index]!.duration;
         }
-        this.emitThrottled();
-      },
-    });
+      }
+      this.emitThrottled();
+    };
+    // Each stretch of one clock, counted from the side's first segment: a discontinuity before that one changes nothing.
+    const stretch = (s: Side) => {
+      const segs = tracks[s].media.segments;
+      return segs.map((seg) => (seg.epoch ?? 0) - (segs[0]!.epoch ?? 0));
+    };
+    const stretches: Record<Side, number[]> = { video: stretch('video'), audio: stretch('audio') };
+    const count = (s: Side) => stretches[s].at(-1)! + 1;
+    if (count('video') === count('audio')) {
+      // The two sides change clocks together, as HLS asks: one pass per stretch, and both carry on from one place.
+      for (let n = 0; n < count('video'); n++) {
+        const pass: Partial<Record<Side, PassSide>> = {};
+        const from: Record<Side, number> = { video: 0, audio: 0 };
+        for (const s of SIDES) {
+          from[s] = stretches[s].indexOf(n);
+          const to = stretches[s].lastIndexOf(n) + 1;
+          if (from[s] < 0) continue;
+          const all = fetch(s);
+          const base = from[s];
+          pass[s] = { segments: tracks[s].media.segments.slice(base, to), fetch: (i, sig) => all(base + i, sig) };
+        }
+        if (n > 0) await merger.cut(Math.min(...SIDES.flatMap((s) => (pass[s] ? [pass[s]!.segments[0]!.start] : []))));
+        await mergePass(merger, pass, signal, { after: (s, index, pushed) => after(s, from[s] + index, pushed) });
+      }
+    } else {
+      // One side changes clocks where the other does not: each carries on at the playlist time by itself.
+      const side = (s: Side): PassSide => {
+        const segments = tracks[s].media.segments;
+        return { segments, fetch: fetch(s), cuts: new Map(segments.flatMap((seg, i): [number, number][] => (i > 0 && seg.discontinuity ? [[i, seg.start]] : []))) };
+      };
+      await mergePass(merger, { video: side('video'), audio: side('audio') }, signal, { after });
+    }
     job.state = 'muxing';
     this.emit();
     await merger.finish();
     return { duration, init: merger.firstInit };
+  }
+
+  /**
+   * Record a live stream whose sound is in a playlist of its own, into one
+   * file with both. The two playlists are reloaded together every target
+   * duration, and what is new on each goes through the same merge as a
+   * download (mergePass), ordered by where each segment lands in the file by
+   * the playlists' count. The video starts LIVE_LEAD_IN back and the audio at
+   * the segment that plays with it (pairStart); their fragments' own
+   * timestamps keep them in step from there.
+   *
+   * A change of clock (an EXT-X-DISCONTINUITY, numbering that starts over, a
+   * stream found again at another address) is a cut: the side that reaches
+   * it waits a little for the other to reach its own, and both carry on from
+   * the end of what is written, anchored together (Merger.cut). A side whose
+   * other never gets there carries on alone. A new init segment starts a new
+   * part, a file of its own, since one file has one joined init. Playlists
+   * that fail to load or stop growing are looked for at the stream's current
+   * address, as in recordLive, and so is a side whose playlist answers but
+   * whose segments are all refused. One side that stays silent for
+   * LiveTiming.staleMs while the other answers ends the recording, which
+   * saves what it has: the other side goes on being written meanwhile, so
+   * the file may end on up to that long of picture without sound, and never
+   * begins without it. Both sides silent get LiveTiming.silentMs, as a
+   * connection that dropped does. Ends on Stop and on EXT-X-ENDLIST too.
+   */
+  private async recordLivePair(variant: Variant, first: Record<Side, MediaPlaylist>, output: LiveOutput, write: Write, job: Job, candidate: Candidate, signal: AbortSignal, stop: StopFlag) {
+    const allow = this.hostRules(candidate);
+    const url: Record<Side, string> = { video: variant.uri, audio: variant.audioUri! };
+    const media: Record<Side, MediaPlaylist> = { ...first };
+    const begin = pairStart(media.video, media.audio, LIVE_LEAD_IN);
+    /** The sequence number each side fetches next. */
+    const next: Record<Side, number> = { video: begin.video.next, audio: begin.audio.next };
+    /**
+     * Where each side's next segment starts, in seconds since the recording
+     * began, by the playlists' count of durations: what orders the two sides
+     * in the file, and where a cut carries on from. The fragments' own
+     * timestamps place them; this only has to be near.
+     */
+    const pos: Record<Side, number> = { video: begin.video.at, audio: begin.audio.at };
+    /** The last segment each side has dealt with (written or missed). */
+    const last: Partial<Record<Side, HlsSegment>> = {};
+    /** The side has had a segment on its current clock, so a discontinuity before its next one is a change. */
+    const running: Record<Side, boolean> = { video: false, audio: false };
+    /** The side's next segment starts on another clock whatever its tags say: its numbering started over, or it was found at another address. */
+    const jump: Record<Side, boolean> = { video: false, audio: false };
+    /** Since when a side has waited at a change for the other side to reach its own. */
+    const held: Partial<Record<Side, number>> = {};
+    /** Since when each side's playlist has failed to load, while it does. */
+    const failing: Partial<Record<Side, number>> = {};
+    /** Since when a renamed init segment could not be read, while that lasts. */
+    let initFailing: number | undefined;
+    /**
+     * Since when every segment a side asked for has failed to load, while that lasts: its playlist still
+     * answers, but its segments are refused (an expired token, usually), and the file gets only the other side.
+     */
+    const dead: Partial<Record<Side, number>> = {};
+    let rig: PairRig | null = null;
+    /**
+     * The next pass that has both sides begins them together (PassHooks.trim): at the start, and after a
+     * change of clock both sides share, where the two windows may begin at different moments again.
+     */
+    let align = true;
+    /** The init each side's segments list now, which a new part is set up with. */
+    const maps: Record<Side, InitRef | null> = { video: null, audio: null };
+    /** `pos` at the start of the current part, and the seconds of video in it. */
+    let partStart = 0;
+    let partDuration = 0;
+    /** Nothing is written into the current part yet, so where it starts can still move. */
+    let empty = true;
+    let lastNews = Date.now();
+    let relocatedAt = 0;
+    let finalPass = false;
+    /** Reloads since the video ended while the audio has not said so. */
+    let afterEnd = 0;
+    /** Why the recording ended early, if it did. */
+    let why: string | undefined;
+    job.duration = 0;
+    const loadInit = async (map: InitRef) => {
+      await allow(map.uri);
+      return fetchBytes(map.uri, { signal, byteRange: map.byteRange });
+    };
+    const setUp = async () => this.pairRig({ video: { container: pairContainer(media.video), map: maps.video }, audio: { container: pairContainer(media.audio), map: maps.audio } }, write, 0, candidate, signal);
+    // The init went out before the length was known; give it the part's span.
+    const finishPart = async () => {
+      if (!rig) return;
+      await rig.merger.finish();
+      const init = rig.merger.firstInit;
+      if (init && partDuration) await output.current().overwriteStart(patchDurations(init, partDuration));
+    };
+
+    for (;;) {
+      const target = (media.video.targetDuration || 2) * 1000;
+      const holdMs = Math.max(this.live.holdMs, 3 * target);
+      // What each side lists that is new.
+      const pending = {} as Record<Side, HlsSegment[]>;
+      for (const s of SIDES) {
+        const window = media[s].segments;
+        const newest = window.at(-1);
+        if (newest && next[s] - (newest.sequence + 1) > Math.max(3, window.length)) {
+          // The whole window is far behind what the side already has: the stream restarted its numbering, and its clock.
+          next[s] = window[0]!.sequence;
+          jump[s] = true;
+          job.note = LIVE_RESTARTED;
+        }
+        const listed = window.filter((seg) => seg.sequence >= next[s]);
+        if (listed.length && listed[0]!.sequence > next[s] && last[s] && !jump[s]) {
+          // Segments left the window unfetched: a hole of about their number times a segment's length.
+          job.note = LIVE_GAP;
+          pos[s] += (listed[0]!.sequence - next[s]) * (listed.reduce((a, seg) => a + seg.duration, 0) / listed.length);
+        }
+        if (listed.length) next[s] = listed[0]!.sequence;
+        pending[s] = listed;
+      }
+      if (pending.video.length) lastNews = Date.now();
+      const news = pending.video.length + pending.audio.length > 0;
+
+      if (!rig && pending.video.length && pending.audio.length) {
+        for (const s of SIDES) maps[s] = pending[s][0]!.map;
+        rig = await setUp();
+      }
+      // A segment that lists another init than the part was set up with: the same bytes under a new name carry on,
+      // other bytes start a new part there, and one that cannot be read is asked for again next time.
+      const newInit: Partial<Record<Side, number>> = {};
+      let unreadable = false;
+      for (const s of rig ? SIDES : []) {
+        const used = rig!.used[s];
+        if (!used) continue;
+        for (const [i, seg] of pending[s].entries()) {
+          if (!seg.map) continue;
+          const state = await initState(used, seg.map, loadInit);
+          if (state === 'same') continue;
+          if (state === 'changed') newInit[s] = seg.sequence;
+          else {
+            unreadable = true;
+            pending[s] = pending[s].slice(0, i);
+          }
+          break;
+        }
+      }
+      if (!unreadable) initFailing = undefined;
+      else {
+        initFailing ??= Date.now();
+        if (finalPass || Date.now() - initFailing >= this.live.silentMs) {
+          why = LIVE_SILENT;
+          break;
+        }
+      }
+
+      /** The first pending segment of a side that cannot follow the one before it: it is on another clock, or lists another init. */
+      const edge = (s: Side): { at: number; part: boolean } | null => {
+        for (const [i, seg] of pending[s].entries()) {
+          if (newInit[s] === seg.sequence) return { at: i, part: true };
+          if ((i === 0 && jump[s]) || (seg.discontinuity && (i > 0 || running[s]))) return { at: i, part: false };
+        }
+        return null;
+      };
+      const writePass = async (lists: Record<Side, HlsSegment[]>) => {
+        const current = rig!.merger;
+        const pass: Partial<Record<Side, PassSide>> = {};
+        for (const s of SIDES) {
+          const list = lists[s];
+          if (!list.length) continue;
+          for (const seg of list) {
+            await allow(seg.uri);
+            if (seg.key.uri) await allow(seg.key.uri);
+          }
+          let at = pos[s];
+          const placed = list.map((seg) => {
+            const segment = { ...seg, start: at };
+            at += seg.duration;
+            return segment;
+          });
+          // A segment that expired or failed to load leaves a gap; decrypt and other errors end the job.
+          pass[s] = { segments: placed, fetch: pairFetch(list, rig!.prefix[s], (_, e) => !signal.aborted && (e instanceof HttpError || e instanceof TypeError)) };
+        }
+        const dealt = (s: Side, index: number) => {
+          const seg = lists[s][index]!;
+          next[s] = seg.sequence + 1;
+          last[s] = seg;
+          pos[s] += seg.duration;
+          pending[s] = pending[s].filter((x) => x.sequence > seg.sequence);
+          return seg;
+        };
+        await mergePass(current, pass, signal, {
+          before: async (s) => {
+            // A part starts with a video segment, so the audio that plays with it goes into the same part.
+            if (s !== 'video' || !output.current().inMemory || output.current().bytes < this.partBytes) return;
+            await finishPart();
+            await output.nextPart();
+            current.restart();
+            partDuration = 0;
+            partStart = Math.min(pos.video, pos.audio);
+            empty = true;
+            job.note = PART_NOTE;
+          },
+          ...(align
+            ? {
+                trim: (s, index) => void dealt(s, index),
+                aligned: (starts) => {
+                  // Both first segments are in hand: the count starts from where they really are against each other.
+                  align = false;
+                  pos.audio = pos.video + (starts.audio - starts.video);
+                  if (empty) partStart = Math.min(pos.video, pos.audio);
+                },
+              }
+            : {}),
+          after: (s, index, pushed) => {
+            const seg = dealt(s, index);
+            running[s] = true;
+            if (pushed) {
+              empty = false;
+              delete dead[s];
+            } else {
+              dead[s] ??= Date.now();
+              job.note = LIVE_GAP;
+            }
+            if (pushed && s === 'video') {
+              job.segmentsDone++;
+              job.duration = (job.duration ?? 0) + seg.duration;
+              partDuration += seg.duration;
+            }
+            this.emitThrottled();
+          },
+        });
+      };
+
+      // Write up to each side's next change, deal with the change, and go on, until nothing writable is left.
+      while (rig) {
+        const edges = { video: edge('video'), audio: edge('audio') };
+        // A new part splits both sides at one moment: where one side lists another init, the other side's
+        // segments from that moment on wait for the new part too, whatever init they list.
+        for (const s of SIDES) {
+          const mine = edges[s];
+          if (!mine?.part) continue;
+          const o: Side = s === 'video' ? 'audio' : 'video';
+          const at = pos[s] + pending[s].slice(0, mine.at).reduce((sum, seg) => sum + seg.duration, 0);
+          let starts = pos[o];
+          const i = pending[o].findIndex((seg) => {
+            const late = starts >= at - seg.duration / 2;
+            starts += seg.duration;
+            return late;
+          });
+          if (i >= 0 && (!edges[o] || i < edges[o]!.at)) edges[o] = { at: i, part: true };
+        }
+        const lists = { video: pending.video.slice(0, edges.video?.at), audio: pending.audio.slice(0, edges.audio?.at) };
+        // The sound never runs ahead of the picture: audio that starts after the video written so far ends waits for
+        // more video. A packager may publish it seconds earlier, and a recording that stopped there, or whose
+        // video stalled, would end on sound without a picture.
+        const videoEnd = pos.video + lists.video.reduce((sum, seg) => sum + seg.duration, 0);
+        let audioAt = pos.audio;
+        const oldest = media.audio.segments[0]?.sequence ?? 0;
+        const ahead = lists.audio.findIndex((seg) => {
+          // A quarter second past the video's end is no running ahead: a stream's last audio segment is often a frame
+          // or two that starts there. And never a segment about to leave its window: waiting would lose it.
+          const late = audioAt >= videoEnd + Math.max(0.25, seg.duration / 2) && seg.sequence - oldest >= 2;
+          audioAt += seg.duration;
+          return late;
+        });
+        if (ahead >= 0) {
+          lists.audio = lists.audio.slice(0, ahead);
+          // Whatever change the audio has further on, it has not reached it yet.
+          edges.audio = null;
+        }
+        if (lists.video.length || lists.audio.length) await writePass(lists);
+        if (!edges.video && !edges.audio) break;
+        const lone: Side | null = edges.video && edges.audio ? null : edges.video ? 'video' : 'audio';
+        if (lone) {
+          // One side is at a change the other has not reached yet: wait for it a little, so both carry on together.
+          const other: Side = lone === 'video' ? 'audio' : 'video';
+          held[lone] ??= Date.now();
+          // Not past the point where the segment that waits is about to leave its window, though: that would lose it.
+          const leaving = pending[lone][0]!.sequence - media[lone].segments[0]!.sequence < 2;
+          const over = finalPass || leaving || media.video.endList || media.audio.endList || failing[other] !== undefined || Date.now() - held[lone]! >= holdMs;
+          if (!over) break;
+        }
+        delete held.video;
+        delete held.audio;
+        const changing = lone ? [lone] : SIDES;
+        if (edges.video?.part || edges.audio?.part) {
+          // One file has one joined init: what follows goes into a new part, set up with the inits listed now.
+          await finishPart();
+          await output.nextPart();
+          for (const s of SIDES) maps[s] = pending[s][0]?.map ?? maps[s];
+          rig = await setUp();
+          partDuration = 0;
+          partStart = Math.min(pos.video, pos.audio);
+          empty = true;
+          job.note = LIVE_NEW_PART;
+        } else if (lone) {
+          await rig.merger.cut(pos[lone] - partStart, lone);
+        } else {
+          const at = Math.max(pos.video, pos.audio);
+          pos.video = pos.audio = at;
+          await rig.merger.cut(at - partStart);
+          align = true;
+        }
+        for (const s of changing) {
+          jump[s] = false;
+          running[s] = false;
+          delete newInit[s];
+        }
+      }
+
+      if (finalPass) break;
+      if (media.video.endList && (media.audio.endList || afterEnd++ >= 2)) break;
+      // As the HLS spec asks: wait one target duration after a change, half of one when nothing was new.
+      // While a playlist fails, a whole one between tries.
+      await stop.sleep(news || failing.video !== undefined || failing.audio !== undefined ? target : target / 2, signal);
+      if (signal.aborted) throw new DOMException('aborted', 'AbortError');
+      // After Stop, reload once more so the file runs up to the moment of the click.
+      finalPass = stop.requested;
+      let refused = false;
+      await Promise.all(
+        SIDES.map(async (s) => {
+          try {
+            const parsed = parseHls(await fetchText(url[s], signal), url[s]);
+            if (parsed.kind !== 'media') throw new Error('The live playlist turned into a master playlist');
+            media[s] = parsed;
+            delete failing[s];
+          } catch (e) {
+            if (signal.aborted) throw e;
+            failing[s] ??= Date.now();
+            refused ||= e instanceof HttpError;
+          }
+        }),
+      );
+      const since = Math.min(failing.video ?? Infinity, failing.audio ?? Infinity);
+      const down = Number.isFinite(since);
+      if (down && finalPass && failing.video !== undefined) {
+        why = LIVE_SILENT;
+        break;
+      }
+      // A side that has loaded none of its segments for a while is as lost as one whose playlist fails.
+      const deadSince = Math.min(dead.video ?? Infinity, dead.audio ?? Infinity);
+      const refusing = Date.now() - deadSince >= this.live.relocateMs;
+      // Look for the stream at its current address: at once when a playlist answers with an HTTP error (often an
+      // expired token), once one has failed otherwise for relocateMs, or once the video has answered without
+      // anything new for a while. Then again every relocateMs while that lasts.
+      const now = Date.now();
+      const lost = down ? refused || now - since >= this.live.relocateMs : refusing || (now - lastNews >= Math.max(this.live.staleMs, 3 * target) && media.video.segments.every((seg) => seg.sequence < next.video));
+      if (lost && !finalPass && now - relocatedAt >= this.live.relocateMs) {
+        relocatedAt = now;
+        const found = await this.relocatePair(candidate, variant, url, allow, signal);
+        if (found) {
+          const quiet = (Date.now() - lastNews) / 1000;
+          const resume = { video: resumeAt(found.video.media, next.video, last.video, quiet), audio: resumeAt(found.audio.media, next.audio, last.audio, quiet) };
+          // Playlists that still answer are left only for ones sure to hold something newer (see recordLive).
+          if (down || refusing || (resume.video.sure && found.video.media.segments.some((seg) => seg.sequence >= resume.video.next))) {
+            for (const s of SIDES) {
+              url[s] = found[s].url;
+              media[s] = found[s].media;
+              next[s] = resume[s].next;
+              delete failing[s];
+            }
+            // The two sides carry on together: a cut for one is a cut for both.
+            if (resume.video.cut || resume.audio.cut) jump.video = jump.audio = true;
+            lastNews = Date.now();
+            job.note = LIVE_MOVED;
+            this.emit();
+            continue;
+          }
+        }
+      }
+      // Both sides silent is a connection that dropped, which gets silentMs to come back. One side silent while the
+      // other answers is that side gone, and every second of it is a picture without sound, or sound without a
+      // picture: staleMs of that, and the recording ends with what it has.
+      const gone = (s: Side) => (failing[s] !== undefined && Date.now() - failing[s]! >= this.live.staleMs) || (dead[s] !== undefined && Date.now() - dead[s]! >= this.live.staleMs);
+      if (failing.video !== undefined && failing.audio !== undefined) {
+        if (Date.now() - since >= this.live.silentMs) {
+          why = LIVE_SILENT;
+          break;
+        }
+      } else if (gone('audio') || gone('video')) {
+        why = gone('audio') ? LIVE_AUDIO_SILENT : LIVE_VIDEO_SILENT;
+        break;
+      }
+    }
+
+    if (!job.segmentsDone) throw new Error(nothingRecorded(why));
+    if (why) job.note = liveEnded(why);
+    job.state = 'muxing';
+    this.emit();
+    await finishPart();
+  }
+
+  /**
+   * Both playlists of a live video and audio pair at the stream's current
+   * address, for a recording whose playlists stopped answering or growing:
+   * the master playlist read again, where the page fetched it last or where
+   * the candidate has it, for the quality's and its audio rendition's URLs
+   * now. For a pair found without a master (see Engine.pairLone), each
+   * playlist where the page fetched it last. Null when that gives no pair of
+   * playlists other than `current` that load and list segments.
+   */
+  private async relocatePair(
+    candidate: Candidate,
+    variant: Variant,
+    current: Record<Side, string>,
+    allow: (uri: string) => Promise<void>,
+    signal: AbortSignal,
+  ): Promise<Record<Side, { url: string; media: MediaPlaylist }> | null> {
+    const fromPage = await this.platform.freshUrl?.(candidate).catch(() => undefined);
+    for (const source of new Set([fromPage, candidate.url])) {
+      if (!source) continue;
+      try {
+        await allow(source);
+        const parsed = parseHls(await fetchText(source, signal), source);
+        let videoUrl = source;
+        let audioUrl: string | undefined;
+        if (parsed.kind === 'master') {
+          const v = sameVariant(parsed.variants.filter((x) => !audioOnlyVariant(x)), variant);
+          if (!v) continue;
+          videoUrl = v.uri;
+          audioUrl = mainRendition(parsed.renditions.filter((r) => r.type === 'AUDIO' && r.groupId === v.audio))?.uri;
+        } else {
+          audioUrl = (await this.platform.freshUrl?.({ ...candidate, id: '', url: current.audio }).catch(() => undefined)) ?? current.audio;
+        }
+        if (!audioUrl || (videoUrl === current.video && audioUrl === current.audio)) continue;
+        const [video, audio] = await Promise.all([videoUrl, audioUrl].map((u) => readMedia(u, allow, signal)));
+        if (!video?.segments.length || !audio?.segments.length) continue;
+        return { video: { url: videoUrl, media: video }, audio: { url: audioUrl, media: audio } };
+      } catch (e) {
+        if (signal.aborted) throw e;
+      }
+    }
+    return null;
   }
 
   /**
@@ -1569,18 +2120,21 @@ export function mainRendition(group: HlsRendition[]): HlsRendition | undefined {
 
 /**
  * Why an audio playlist cannot be merged with its video, or null when it can:
- * both complete, one init segment each, no discontinuities. Either side may be
- * fMP4 or MPEG-TS (see pairContainer), but fMP4 needs its init. At inspect
- * time only the audio is known; run() checks again with both.
+ * both complete or both live (or the audio ended a moment before the video,
+ * as when a stream ends), with segments, and an init for fMP4. Either
+ * side may be fMP4 or MPEG-TS (see pairContainer). Discontinuities are fine
+ * (see Merger.cut). A download writes one joined init for the whole file, so
+ * a complete playlist that switches inits is refused; a recording follows a
+ * new init as it comes. At inspect time only the audio is known; run() checks
+ * again with both.
  */
 export function pairProblem(audio: MediaPlaylist, video?: MediaPlaylist): string | null {
   const sides = video ? [video, audio] : [audio];
-  if (sides.some((m) => !m.endList)) return AUDIO_LIVE;
+  // A live video whose audio has already ended is a stream in its last seconds, recorded like any live one.
+  if (video?.endList && !audio.endList) return AUDIO_OTHER_KIND;
   if (!audio.segments.length) return AUDIO_EMPTY;
   if (sides.some((m) => pairContainer(m) === 'fmp4' && !isFmp4(m))) return AUDIO_NO_INIT;
-  // A discontinuity before the first segment changes nothing.
-  if (sides.some((m) => m.segments.some((s, i) => i > 0 && s.discontinuity))) return AUDIO_DISCONTINUITY;
-  if (sides.some((m) => initKeys(m.segments).size > 1)) return AUDIO_NEW_INIT;
+  if (sides.some((m) => m.endList && initKeys(m.segments).size > 1)) return AUDIO_NEW_INIT;
   return null;
 }
 
@@ -1611,9 +2165,9 @@ export function isEncrypted(init: Uint8Array): boolean {
 
 /**
  * Read an audio rendition playlist to merge with `video` (when known): the
- * playlist, or null and the note that says why the download is video only.
- * Inspect and run() both read it here, so a playlist that fails to load says
- * the same in the sheet and on the job. Throws only when `signal` aborts.
+ * playlist, or null and why it cannot be merged. Inspect and run() both read
+ * it here, so a playlist that fails to load says the same in the sheet and on
+ * the job. Throws only when `signal` aborts.
  */
 async function readAudio(
   uri: string,
@@ -1633,9 +2187,86 @@ async function readAudio(
   }
 }
 
-/** Read an audio rendition playlist at inspect time: null when it can be merged, else the note that says why not. */
-async function audioVerdict(uri: string, allow: (uri: string) => Promise<void>, signal: AbortSignal): Promise<string | null> {
-  return (await readAudio(uri, allow, signal)).problem;
+/** Read an audio rendition playlist at inspect time: why it cannot be merged, if it cannot, and whether it is live. */
+async function audioVerdict(uri: string, allow: (uri: string) => Promise<void>, signal: AbortSignal): Promise<{ problem: string | null; live: boolean }> {
+  const { media, problem } = await readAudio(uri, allow, signal);
+  return { problem, live: !!media && !media.endList };
+}
+
+/** A media playlist read now, or null when it does not load or is a master. */
+async function readMedia(uri: string, allow: (uri: string) => Promise<void>, signal: AbortSignal): Promise<MediaPlaylist | null> {
+  try {
+    await allow(uri);
+    const parsed = parseHls(await fetchText(uri, signal), uri);
+    return parsed.kind === 'media' ? parsed : null;
+  } catch (e) {
+    if (signal.aborted) throw e;
+    return null;
+  }
+}
+
+/**
+ * The one track a media playlist carries, when it carries only one. For fMP4
+ * the init segment says (one small request); packed audio says by its
+ * segment names. Undefined for a playlist with both, and for MPEG-TS, which
+ * tells only once a segment is read and nearly always carries both.
+ */
+async function loneTracks(media: MediaPlaylist, allow: (uri: string) => Promise<void>, signal: AbortSignal): Promise<'video' | 'audio' | undefined> {
+  const first = media.segments[0];
+  if (!first) return undefined;
+  if (!first.map) return /\.(aac|mp3|ac3|ec3)(\?|#|$)/i.test(first.uri) ? 'audio' : undefined;
+  try {
+    await allow(first.map.uri);
+    const kinds = new Set(trackHandlers(await fetchBytes(first.map.uri, { signal, byteRange: first.map.byteRange, retries: 1 })).values());
+    if (kinds.has('vide') === kinds.has('soun')) return undefined;
+    return kinds.has('vide') ? 'video' : 'audio';
+  } catch (e) {
+    if (signal.aborted) throw e;
+    return undefined;
+  }
+}
+
+/** A URL's origin and directory, '' when it is no URL. */
+function dirOf(url: string): string {
+  try {
+    const u = new URL(url);
+    return u.origin + u.pathname.slice(0, u.pathname.lastIndexOf('/') + 1);
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * True when a video only playlist and an audio only one, both read just now,
+ * are the two halves of one stream. Either reports on the other (LL-HLS
+ * EXT-X-RENDITION-REPORT), or they sit in one directory, or `only` says the
+ * tab has no other candidate, and then they must also fit: both complete and
+ * equally long, or both live with windows that end at the same moment by
+ * their dates, or on the same target duration when they carry no dates.
+ */
+export function halves(video: MediaPlaylist, videoUrl: string, audio: MediaPlaylist, audioUrl: string, only: boolean): boolean {
+  const vEnd = video.segments.at(-1);
+  const aEnd = audio.segments.at(-1);
+  if (!vEnd || !aEnd || video.endList !== audio.endList) return false;
+  const reports = (m: MediaPlaylist, url: string) => !!m.reports?.some((r) => manifestUrl(r) === manifestUrl(url) || sameStream(r, url));
+  if (reports(video, audioUrl) || reports(audio, videoUrl)) return true;
+  if (dirOf(videoUrl) !== dirOf(audioUrl) && !only) return false;
+  const target = Math.max(video.targetDuration, audio.targetDuration, 1);
+  if (video.endList) return Math.abs(video.totalDuration - audio.totalDuration) <= target;
+  if (vEnd.date !== undefined && aEnd.date !== undefined) return Math.abs(vEnd.date + vEnd.duration * 1000 - (aEnd.date + aEnd.duration * 1000)) <= 2000 * target;
+  return Math.abs(video.targetDuration - audio.targetDuration) < 0.5;
+}
+
+/** Give a lone video playlist's inspection the playlist that holds its sound. */
+function withAudio(inspection: Inspection, audioUrl: string): void {
+  const variant = inspection.variants[0];
+  if (!variant) return;
+  variant.audioUri = audioUrl;
+  variant.audioLabel = 'separate';
+  inspection.notes = inspection.notes.filter((n) => n !== VIDEO_ALONE);
+  // The audio playlist's row folds under this one.
+  inspection.children = [audioUrl];
+  delete inspection.tracks;
 }
 
 /**
@@ -1902,6 +2533,61 @@ export function resumeAt(media: MediaPlaylist, next: number, last: HlsSegment | 
   return { next: from, cut: true, sure: false };
 }
 
+/**
+ * Fetch for one side of a merge: a segment's bytes, decrypted, behind the
+ * side's MPEG-TS init when it has one. `skip` says which failures leave the
+ * segment out instead of failing the pass.
+ */
+function pairFetch(segments: HlsSegment[], prefix: Uint8Array | null, skip: (index: number, e: unknown) => boolean): PassSide['fetch'] {
+  return async (i, signal) => {
+    const seg = segments[i]!;
+    try {
+      const raw = await fetchBytes(seg.uri, { signal, byteRange: seg.byteRange });
+      const data = await decryptSegment(raw, seg.key, seg.sequence, signal);
+      return prefix ? joinBytes(prefix, data) : data;
+    } catch (e) {
+      if (skip(i, e)) return null;
+      throw e;
+    }
+  };
+}
+
+/**
+ * Where a recording of a live video and its separate audio starts on each
+ * side: the video `leadInSec` back, as any recording does, and the audio at
+ * the segment that plays with the video's first. By their dates where both
+ * playlists date their segments (EXT-X-PROGRAM-DATE-TIME), else by how far
+ * each is from the end of its window, a guess that the two windows end at
+ * the same moment, which the first pass puts right from the fragments' own
+ * timestamps (PassHooks.trim). `next` is the sequence number to start with
+ * and `at` where that segment starts, in seconds from the earlier of the two.
+ */
+export function pairStart(video: MediaPlaylist, audio: MediaPlaylist, leadInSec: number): Record<Side, { next: number; at: number }> {
+  const after = (m: MediaPlaylist) => (m.segments.at(-1)?.sequence ?? m.mediaSequence - 1) + 1;
+  let v = video.segments[liveStartIndex(video, leadInSec)];
+  if (!v) return { video: { next: after(video), at: 0 }, audio: { next: after(audio), at: 0 } };
+  let a: HlsSegment | undefined;
+  /** The audio's start minus the video's, in seconds. */
+  let offset = 0;
+  const audioFrom = audio.segments[0]?.date;
+  if (v.date !== undefined && audioFrom !== undefined) {
+    // A packager may publish the sound seconds ahead of the picture, so the audio window begins later than the
+    // video's: the video starts where the audio reaches back to, not with seconds of picture without sound.
+    v = video.segments.find((s) => s.sequence >= v!.sequence && s.date! + s.duration * 1000 > audioFrom + 1) ?? v;
+    // The audio segment still playing when the video starts.
+    const from = v.date!;
+    a = audio.segments.find((s) => s.date! + s.duration * 1000 > from + 1);
+    if (a) offset = (a.date! - from) / 1000;
+  } else {
+    // Seconds from the video's start to the end of its window: the audio starts as far from the end of its own, or a little further.
+    const left = video.totalDuration - v.start;
+    a = [...audio.segments].reverse().find((s) => audio.totalDuration - s.start >= left - 0.001) ?? audio.segments[0];
+    if (a) offset = left - (audio.totalDuration - a.start);
+  }
+  if (!a) return { video: { next: v.sequence, at: 0 }, audio: { next: after(audio), at: 0 } };
+  return { video: { next: v.sequence, at: Math.max(0, -offset) }, audio: { next: a.sequence, at: Math.max(0, offset) } };
+}
+
 /** Fetches each distinct EXT-X-MAP init segment once per job. One that failed is fetched again for the next segment that lists it. */
 function initLoader(signal: AbortSignal): (seg: HlsSegment) => Promise<Uint8Array> | null {
   const cache = new Map<string, Promise<Uint8Array>>();
@@ -1916,6 +2602,26 @@ function initLoader(signal: AbortSignal): (seg: HlsSegment) => Promise<Uint8Arra
     }
     return p;
   };
+}
+
+/** MPEG-TS stream types mux.js does not read, by what they hold. It reads H.264 (0x1b) and AAC in ADTS (0x0f). */
+const TS_VIDEO: Record<number, string> = { 0x01: 'MPEG-1 video', 0x02: 'MPEG-2 video', 0x10: 'MPEG-4 Visual', 0x24: 'HEVC', 0x33: 'VVC' };
+const TS_AUDIO: Record<number, string> = { 0x03: 'MPEG audio (MP3)', 0x04: 'MPEG audio (MP3)', 0x11: 'AAC in LATM', 0x81: 'Dolby Digital', 0x87: 'Dolby Digital Plus' };
+
+/**
+ * Why an MPEG-TS stream with these stream types (see tsStreamTypes) cannot be
+ * repackaged whole, or null when it can. mux.js reads H.264 and AAC and
+ * leaves every other stream out without a word, so a stream with HEVC video
+ * would be saved as its sound alone, and one with Dolby or MP3 audio as a
+ * picture without sound. A stream that lists no video, or no audio, at all
+ * has none to lose.
+ */
+export function tsProblem(types: number[]): string | null {
+  const lost = (unread: Record<number, string>, read: number) => (types.includes(read) ? undefined : types.map((t) => unread[t]).find(Boolean));
+  const video = lost(TS_VIDEO, 0x1b);
+  if (video) return `This stream's video is ${video} in MPEG-TS, which Magpie cannot repackage, so the file would have no picture.`;
+  const audio = lost(TS_AUDIO, 0x0f);
+  return audio ? noSound(`This stream's audio is ${audio} in MPEG-TS, which Magpie cannot repackage.`) : null;
 }
 
 /**
@@ -1939,8 +2645,19 @@ export function sinkContainer(container: MediaPlaylist['container'], first: Uint
 function sinkFor(container: MediaPlaylist['container'], first: Uint8Array, write: Write, durationSec: number): Sink {
   if (sinkContainer(container, first) === 'fmp4') return passthroughSink(write);
   const ts = tsSink(write, durationSec);
+  /** Whether the stream's program map has been read, to refuse one mux.js would repackage in half (see tsProblem). */
+  let checked = false;
   return {
-    push: (segment, segInit) => ts.push(segInit && initContainer(segInit, 'ts') === 'ts' ? joinBytes(segInit, segment) : segment, null),
+    push: async (segment, segInit) => {
+      const data = segInit && initContainer(segInit, 'ts') === 'ts' ? joinBytes(segInit, segment) : segment;
+      const types = checked ? null : tsStreamTypes(data);
+      if (types) {
+        checked = true;
+        const problem = tsProblem(types);
+        if (problem) throw new Error(problem);
+      }
+      return ts.push(data, null);
+    },
     discontinuity: (atSec) => ts.discontinuity(atSec),
     flush: () => ts.flush(),
     get firstInit() {

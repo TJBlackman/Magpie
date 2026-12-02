@@ -95,6 +95,8 @@ export interface Candidate {
   group?: AssetGroup;
   /** Where to save, relative to the downloads folder, with extension. Replaces the name built from the title. */
   saveAs?: string;
+  /** A playlist seen without its master that carries one track only (see Inspection.tracks): the card says so before anyone records half a stream. */
+  tracks?: 'video' | 'audio';
 }
 
 export interface Variant {
@@ -109,13 +111,14 @@ export interface Variant {
   audioGroup?: string;
   /**
    * The separate audio merged into this variant's file: the rendition playlist
-   * (HLS) or the audio init segment (DASH). Unset when the download is video
-   * only, see the inspection notes for why.
+   * (HLS) or the audio init segment (DASH). Unset when the video's own
+   * segments carry the sound. A variant whose separate audio cannot be merged
+   * is not offered at all.
    */
   audioUri?: string;
   /** Name or language of the audio that will be merged, for labels. */
   audioLabel?: string;
-  /** No video: an audio only DASH representation, saved as .m4a. */
+  /** No video: an audio only DASH representation or HLS playlist, saved as .m4a. */
   audioOnly?: boolean;
 }
 
@@ -141,9 +144,22 @@ export interface Inspection {
    * every segment URL shares at each end. A rule that would cover the MPD's
    * own directory with no suffix is left out. So at most two strings per
    * representation, however many segments it has, since candidates live in
-   * storage.session.
+   * storage.session. A lone video playlist that found the playlist with its
+   * sound lists that one here, so its row folds away too.
    */
   children?: string[];
+  /**
+   * A media playlist read on its own that carries one track only and found no
+   * other half: the video of a stream whose sound is elsewhere, or sound
+   * without a picture. Unset when it carries both, when its other half was
+   * found, or when Magpie cannot tell.
+   */
+  tracks?: 'video' | 'audio';
+  /**
+   * For such an audio playlist that did find its video: the candidate id of
+   * the video playlist it is merged into. Its row folds under that one.
+   */
+  pairedWith?: string;
 }
 
 /**
