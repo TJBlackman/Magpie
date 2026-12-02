@@ -87,6 +87,9 @@ func main() {
 	mux.Handle("/live-fmp4/", noCache(withMime(&liveSim{prefix: "/live-fmp4/", dir: filepath.Join(media, "hls-live-fmp4"), starts: map[string]time.Time{}})))
 	// The hls-ts clip with ads stitched in the way Twitch does it, see liveSim.
 	mux.Handle("/live-ads/", noCache(withMime(&liveSim{prefix: "/live-ads/", dir: filepath.Join(media, "hls-ts"), ads: filepath.Join(media, "ad"), starts: map[string]time.Time{}})))
+	// Live with the sound in a playlist of its own, named the way a low latency
+	// packager names things, see altLiveSim.
+	mux.Handle("/live-alt/", noCache(withMime(&altLiveSim{prefix: "/live-alt/", dir: filepath.Join(media, "hls-altaudio"), starts: map[string]time.Time{}})))
 	// Live DASH: the dash fixture replayed as a dynamic MPD, see dashLiveSim.
 	// Its UTCTiming element points players and the recorder at /time.
 	mux.Handle("/live-dash/", noCache(withMime(&dashLiveSim{prefix: "/live-dash/", dir: filepath.Join(media, "dash"), starts: map[string]time.Time{}})))
@@ -372,6 +375,166 @@ func (l *liveSim) playlist(w http.ResponseWriter, session string) {
 	}
 	if n == len(entries) {
 		b.WriteString("#EXT-X-ENDLIST\n")
+	}
+	fmt.Fprint(w, b.String())
+}
+
+// altLiveSim replays the hls-altaudio fixture, a video only rendition and an
+// audio only one, as a live stream the way a low latency packager with
+// separate audio serves it, at <prefix><stream>/:
+//
+//   - playlist.m3u8 is the master. It names its two playlists after the
+//     session that asked (chunklist_session<n>_vo_b2000000_cmaf.m3u8 and
+//     ..._ao_...), and every request is a new session, so no two reads of the
+//     master list the same names. A playlist answers under any session number.
+//   - Both playlists number their segments alike, date each one
+//     (EXT-X-PROGRAM-DATE-TIME) and report on the other
+//     (EXT-X-RENDITION-REPORT).
+//   - Two segments are out at the start and one more each target duration. The
+//     window keeps the newest four, and EXT-X-ENDLIST follows the last. The
+//     audio's sixth segment, a single 21 ms frame, comes out with the video's
+//     fifth, so both playlists end together.
+//
+// Each stream id gets its own clock from its first playlist request.
+type altLiveSim struct {
+	prefix   string
+	dir      string
+	mu       sync.Mutex
+	starts   map[string]time.Time
+	sessions int
+}
+
+var (
+	altList = regexp.MustCompile(`^chunklist_session(\d+)_(vo|ao)_b\d+_cmaf\.m3u8$`)
+	altFile = regexp.MustCompile(`^stream_(vo|ao)_(.+)$`)
+)
+
+// altSide is one rendition of the fixture: its init segment and its segments
+// with their lengths in seconds.
+type altSide struct {
+	init  string
+	names []string
+	secs  []float64
+}
+
+func (a *altLiveSim) side(kind string) (altSide, error) {
+	sub := "video"
+	if kind == "ao" {
+		sub = "audio"
+	}
+	data, err := os.ReadFile(filepath.Join(a.dir, sub, "index.m3u8"))
+	if err != nil {
+		return altSide{}, err
+	}
+	var out altSide
+	var dur float64
+	for _, line := range strings.Split(strings.ReplaceAll(string(data), "\r", ""), "\n") {
+		switch {
+		case strings.HasPrefix(line, "#EXT-X-MAP:URI=\""):
+			out.init = strings.TrimSuffix(strings.TrimPrefix(line, "#EXT-X-MAP:URI=\""), "\"")
+		case strings.HasPrefix(line, "#EXTINF:"):
+			dur, _ = strconv.ParseFloat(strings.TrimSuffix(strings.TrimPrefix(line, "#EXTINF:"), ","), 64)
+		case line != "" && !strings.HasPrefix(line, "#"):
+			out.names = append(out.names, line)
+			out.secs = append(out.secs, dur)
+		}
+	}
+	if out.init == "" || len(out.names) == 0 {
+		return altSide{}, fmt.Errorf("the %s rendition of %s lists no init or no segments", sub, a.dir)
+	}
+	return out, nil
+}
+
+func (a *altLiveSim) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	parts := strings.Split(strings.TrimPrefix(r.URL.Path, a.prefix), "/")
+	if len(parts) != 2 || parts[0] == "" {
+		http.NotFound(w, r)
+		return
+	}
+	stream, file := parts[0], parts[1]
+	if file == "playlist.m3u8" {
+		a.mu.Lock()
+		a.sessions++
+		n := 10000000 + a.sessions
+		a.mu.Unlock()
+		fmt.Fprintf(w, "#EXTM3U\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXT-X-VERSION:9\n"+
+			"#EXT-X-MEDIA:TYPE=AUDIO,NAME=\"Audio-1\",GROUP-ID=\"1\",LANGUAGE=\"en-us\",AUTOSELECT=YES,DEFAULT=YES,CHANNELS=\"2\",URI=\"chunklist_session%d_ao_b128000_cmaf.m3u8\"\n"+
+			"#EXT-X-STREAM-INF:BANDWIDTH=2279879,AVERAGE-BANDWIDTH=2000000,NAME=\"720p 2.0mbps\",CODECS=\"avc1.64001f,mp4a.40.2\",RESOLUTION=1280x720,AUDIO=\"1\",CLOSED-CAPTIONS=NONE\n"+
+			"chunklist_session%d_vo_b2000000_cmaf.m3u8\n", n, n)
+		return
+	}
+	if m := altList.FindStringSubmatch(file); m != nil {
+		a.playlist(w, stream, m[1], m[2])
+		return
+	}
+	if m := altFile.FindStringSubmatch(file); m != nil {
+		side, err := a.side(m[1])
+		if err != nil {
+			http.Error(w, err.Error(), 500)
+			return
+		}
+		sub, name := "video", filepath.Base(m[2])
+		if m[1] == "ao" {
+			sub = "audio"
+		}
+		if name == "init.mp4" {
+			name = side.init
+		}
+		http.ServeFile(w, r, filepath.Join(a.dir, sub, name))
+		return
+	}
+	http.NotFound(w, r)
+}
+
+func (a *altLiveSim) playlist(w http.ResponseWriter, stream, session, kind string) {
+	video, err := a.side("vo")
+	if err != nil {
+		http.Error(w, err.Error(), 500)
+		return
+	}
+	side, err := a.side(kind)
+	if err != nil {
+		http.Error(w, err.Error(), 500)
+		return
+	}
+	const target = 4
+
+	a.mu.Lock()
+	start, ok := a.starts[stream]
+	if !ok {
+		start = time.Now().Truncate(time.Millisecond)
+		a.starts[stream] = start
+	}
+	a.mu.Unlock()
+
+	// The video sets the pace; the audio lists as many, and all it has once the video is complete.
+	n := 2 + int(time.Since(start)/(target*time.Second))
+	ended := n >= len(video.names)
+	if ended || n > len(side.names) {
+		n = len(side.names)
+	}
+	from := n - 4
+	if from < 0 {
+		from = 0
+	}
+	other := "ao_b128000"
+	if kind == "ao" {
+		other = "vo_b2000000"
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "#EXTM3U\n#EXT-X-TARGETDURATION:%d\n#EXT-X-VERSION:9\n#EXT-X-MEDIA-SEQUENCE:%d\n#EXT-X-MAP:URI=\"stream_%s_init.mp4\"\n", target, from, kind)
+	at := 0.0
+	for i := 0; i < n; i++ {
+		if i >= from {
+			date := start.Add(time.Duration(at * float64(time.Second)))
+			fmt.Fprintf(&b, "#EXT-X-PROGRAM-DATE-TIME:%s\n#EXTINF:%.5f,\nstream_%s_%s\n", xsDateTime(date), side.secs[i], kind, side.names[i])
+		}
+		at += side.secs[i]
+	}
+	if ended {
+		b.WriteString("#EXT-X-ENDLIST\n")
+	} else {
+		fmt.Fprintf(&b, "#EXT-X-RENDITION-REPORT:URI=\"chunklist_session%s_%s_cmaf.m3u8\",LAST-MSN=%d,LAST-PART=0\n", session, other, n-1)
 	}
 	fmt.Fprint(w, b.String())
 }

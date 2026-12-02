@@ -1,5 +1,5 @@
 // Firefox smoke test: installs the MV2 build via geckodriver, plays the live,
-// HLS TS, gated, fMP4 master and separate audio (fMP4 and MPEG-TS) pages,
+// live with separate audio, HLS TS, gated, fMP4 master and separate audio (fMP4 and MPEG-TS) pages,
 // drives the popup (opened as a page) to download, and checks the resulting
 // file decodes to the reference frames; the separate audio cases also check the
 // audio packets and that Firefox itself plays the merged file. Playwright's
@@ -190,6 +190,9 @@ async function main() {
     for (const [page, urlPart, expectName, merged] of [
       // Live first, while it is the only master playlist in the popup's all tabs list.
       ['/live.html', '/master.m3u8', /^Harbor Webcam \[720p\] \d{4}-\d\d-\d\d \d\d\.\d\d\.mp4$/],
+      // A live stream whose sound is in a playlist of its own, under a master that renames its playlists on every
+      // read: one row, and the recording holds both tracks.
+      ['/live.html?src=altaudio', '/live-alt/', /^Pier Webcam \[720p\] \d{4}-\d\d-\d\d \d\d\.\d\d\.mp4$/, true],
       ['/hls-ts.html', '/media/hls-ts/index.m3u8', 'Harbor at Dusk.mp4'],
       ['/gated.html', '/gated/media/index.m3u8', 'Gated HLS.mp4'],
       ['/hls-fmp4.html', '/media/hls-fmp4/master.m3u8', 'Night Train, multi rendition [720p].mp4'],
@@ -205,6 +208,9 @@ async function main() {
 
       await openPopup();
       const row = await driver.wait(until.elementLocated(By.css(`[data-testid="candidate"][data-url*="${urlPart}"]`)), 15_000);
+      // One row per stream: the playlists its player loads fold under it, none is offered alone.
+      const rows = await driver.findElements(By.css(`[data-testid="candidate"][data-url*="${urlPart}"]`));
+      if (rows.length !== 1) failures.push(`${page}: ${rows.length} rows for ${urlPart}, expected 1`);
       // A frame of the stream, decoded in the background page, shows on the card.
       const thumb = await driver.wait(until.elementLocated(By.css(`[data-testid="candidate"][data-url*="${urlPart}"] [data-testid="thumb"]`)), 8_000).catch(() => null);
       const thumbSrc = thumb ? await thumb.getAttribute('src') : '';

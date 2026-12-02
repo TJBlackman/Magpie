@@ -4,15 +4,22 @@
 <body>
 <h1>Live HLS</h1>
 <p><a href="/">back</a></p>
-<p>The hls-ts clip replayed as a live stream: a new segment every 4 s, ends after about 12 s. Add <code>?churn=cachebust</code> or <code>?churn=msn</code> to make the player change the playlist URL on every reload, <code>?src=fmp4</code> to play fMP4 segments stamped hours into the stream, <code>?src=ads</code> for ads stitched in the way Twitch does it (a preroll, then one in place of the third segment; ends after about 16 s).</p>
+<p>The hls-ts clip replayed as a live stream: a new segment every 4 s, ends after about 12 s. Add <code>?churn=cachebust</code> or <code>?churn=msn</code> to make the player change the playlist URL on every reload, <code>?src=fmp4</code> to play fMP4 segments stamped hours into the stream, <code>?src=ads</code> for ads stitched in the way Twitch does it (a preroll, then one in place of the third segment; ends after about 16 s), <code>?src=altaudio</code> for a stream whose sound is in a playlist of its own, under a master that names its playlists after the session that asked.</p>
 <video controls muted playsinline></video>
 <div id="status">loading</div>
 <script>
   // A fresh session per page load, so every visit starts the stream from its first segment.
   // ?src=fmp4 plays an fMP4 rendition whose timestamps start hours in, ?src=ads the clip with stitched ads.
   const src = new URLSearchParams(location.search).get('src');
-  const prefix = src === 'fmp4' ? '/live-fmp4/' : src === 'ads' ? '/live-ads/' : '/live/';
-  document.querySelector('video').dataset.src = prefix + Math.random().toString(36).slice(2) + '/master.m3u8';
+  const prefix = src === 'fmp4' ? '/live-fmp4/' : src === 'ads' ? '/live-ads/' : src === 'altaudio' ? '/live-alt/' : '/live/';
+  const video = document.querySelector('video');
+  // The separate audio stream's master carries a cache buster, as that kind of player adds one, so its URL does not end in .m3u8.
+  video.dataset.src = prefix + Math.random().toString(36).slice(2) + (src === 'altaudio' ? '/playlist.m3u8?nc=' + Math.random() : '/master.m3u8');
+  if (src === 'altaudio') {
+    video.dataset.player = 'hls';
+    // A title of its own, so its recording never takes the name of another live page's in the same minute.
+    document.querySelector('meta[property="og:title"]').content = 'Pier Webcam';
+  }
 </script>
 <script src="/player.js"></script>
 </body>

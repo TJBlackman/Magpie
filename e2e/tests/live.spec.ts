@@ -98,6 +98,55 @@ test('live with stitched ads: records the stream without them, the audio in step
   expect(duration).toBeLessThan(16.3);
 });
 
+// /live.html?src=altaudio replays the hls-altaudio clip the way a low latency packager with separate audio serves a
+// live stream (see altLiveSim in the test server): a master that names a video only playlist and an audio only one
+// after the session that asked, other names on every read, so the playlists the page's player loads are never the
+// ones Magpie's own read of the master lists.
+test('live with the sound in its own playlist: one row for the stream, whatever its playlists are named', async ({ magpie }) => {
+  const page = await magpie.context.newPage();
+  await playAndWait(page, '/live.html?src=altaudio');
+  await waitForReloads(page, 2);
+  const popup = await magpie.popup();
+  const rows = popup.locator('[data-testid="candidate"][data-url*="/live-alt/"]');
+  await expect(rows.first().getByTestId('live-badge')).toBeVisible({ timeout: 15_000 });
+  // The master is the row. The player's video and audio playlists fold under it: neither half is offered alone.
+  await expect(rows).toHaveCount(1);
+  await expect(rows.first()).toHaveAttribute('data-url', /playlist\.m3u8/);
+  await expect(popup.getByTestId('tracks-badge')).toHaveCount(0);
+});
+
+test('live with the sound in its own playlist: the recording has the video and the audio', async ({ magpie }) => {
+  const page = await magpie.context.newPage();
+  await playAndWait(page, '/live.html?src=altaudio');
+  const popup = await magpie.popup();
+  await startRecording(popup, '/live-alt/', 'playlist.m3u8');
+  const { jobId, filename } = await finished(popup);
+  expect(filename).toMatch(/^Pier Webcam \[720p\] \d{4}-\d\d-\d\d \d\d\.\d\d\.mp4$/);
+  const file = await magpie.exportJob(popup, jobId, 'live-altaudio.mp4');
+  // Every frame and every audio packet, one video and one audio stream, starting together.
+  expectFramesMatch(file, '720');
+  expectAudioMatch(file);
+  expectAvPair(file);
+  const { start, duration } = probeTimes(file);
+  expect(start).toBeLessThan(0.1);
+  expect(duration).toBeGreaterThan(19.9);
+  expect(duration).toBeLessThan(20.2);
+});
+
+test('live with the sound in its own playlist: Stop saves both tracks of what was recorded', async ({ magpie }) => {
+  const page = await magpie.context.newPage();
+  await playAndWait(page, '/live.html?src=altaudio');
+  const popup = await magpie.popup();
+  const job = await startRecording(popup, '/live-alt/', 'playlist.m3u8');
+  await job.getByRole('button', { name: 'Stop' }).click();
+  const { jobId } = await finished(popup);
+  const file = await magpie.exportJob(popup, jobId, 'live-altaudio-stopped.mp4');
+  // At least the two segments out at the start, 120 frames each, with their audio: two 4 s segments are 375 packets.
+  expectFramesPrefix(file, '720', 240, { allowAll: true });
+  expectAudioMatch(file, { allowMissing: 939 - 375 });
+  expectAvPair(file);
+});
+
 // /live-dash.html replays the dash clip as a dynamic MPD on a session clock
 // that starts with the player's first request: 4 s segment n is published 4n s
 // in, the MPD keeps 20 s of time shift and has the player reload it every 2 s,
