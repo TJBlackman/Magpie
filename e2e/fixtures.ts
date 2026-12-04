@@ -1,6 +1,6 @@
 import { test as base, chromium, type BrowserContext, type Page, type Worker } from '@playwright/test';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { closeSync, mkdirSync, openSync, readFileSync, readSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { downloadsDir, extensionDir, refDir } from './paths';
 
@@ -101,7 +101,39 @@ function wslPath(winPath: string): string {
   return winPath.replace(/^([A-Za-z]):\\/, (_, d) => `/mnt/${d.toLowerCase()}/`).replace(/\\/g, '/');
 }
 
+/** Top level box types of an MP4, reading only the box headers. */
+export function topBoxes(file: string): string[] {
+  const fd = openSync(file, 'r');
+  const size = statSync(file).size;
+  const head = Buffer.alloc(16);
+  const out: string[] = [];
+  try {
+    for (let pos = 0; pos + 8 <= size; ) {
+      if (readSync(fd, head, 0, 16, pos) < 8) break;
+      let length = head.readUInt32BE(0);
+      if (length === 1) length = Number(head.readBigUInt64BE(8));
+      if (length < 8) break;
+      out.push(head.toString('latin1', 4, 8));
+      pos += length;
+    }
+  } finally {
+    closeSync(fd);
+  }
+  return out;
+}
+
+/**
+ * `file` must be a plain MP4, one sample table for the whole of it, and not fragments: a player has to be able
+ * to seek in what Magpie saves, with the sound still there afterwards.
+ */
+export function expectPlainMp4(file: string) {
+  const top = topBoxes(file);
+  expect(top, 'top level boxes').toContain('moov');
+  expect(top, 'top level boxes').not.toContain('moof');
+}
+
 function frameHashes(file: string, rendition: '720' | '480' | '360') {
+  expectPlainMp4(file);
   const got = ffmpeg(['-hide_banner', '-loglevel', 'error', '-i', wslPath(file), '-map', '0:v', '-f', 'framemd5', '-'])
     .split('\n')
     .filter((l) => l && !l.startsWith('#'))
@@ -313,6 +345,7 @@ export function probeStreams(file: string): ProbedStream[] {
 
 /** `file` must hold exactly one video and one audio stream whose start times differ by under `maxSkewSec`. Returns the skew in seconds. */
 export function expectAvPair(file: string, maxSkewSec = 0.05): number {
+  expectPlainMp4(file);
   const streams = probeStreams(file);
   const video = streams.filter((s) => s.type === 'video');
   const audio = streams.filter((s) => s.type === 'audio');

@@ -12,6 +12,11 @@
  * goes through a tsTrackProducer per side inside Merger. The TS video only
  * case runs Merger with no audio side, which writes the producer's video
  * through passthroughSink.
+ *
+ * Each file is then finished the way OutputFile.finish does: a SampleIndex
+ * (src/engine/plain.ts) that watched every write turns the fragmented MP4 into
+ * a plain one. The checks run on that file, and one more compares it packet by
+ * packet with the fragmented bytes, kept beside it as *.fragmented.mp4.
  */
 import { Buffer } from 'node:buffer';
 import { execFileSync } from 'node:child_process';
@@ -47,6 +52,7 @@ nodeModule.registerHooks({
   },
 });
 const { Merger, mergePass } = await import('../src/engine/merge.ts');
+const { SampleIndex } = await import('../src/engine/plain.ts');
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const media = join(root, 'testsite', 'public', 'media');
@@ -159,10 +165,18 @@ function passSide(files: string[], durations: number[]): PassSide {
   return { segments, fetch: async (index) => read(files[index]!) };
 }
 
-/** Merge a pair the way the engine's downloadPair does, and write the file. */
-async function merge(pair: Pair): Promise<void> {
+/** Where the fragmented bytes of a case are kept, beside the finished file. */
+const fragmentedPath = (out: string) => out.replace(/\.mp4$/, '.fragmented.mp4');
+
+/**
+ * Merge a pair the way the engine's downloadPair does, and write the file as OutputFile.finish would: a plain
+ * MP4. Returns why the index left it fragmented, or null when it did not.
+ */
+async function merge(pair: Pair): Promise<string | null> {
   const chunks: Uint8Array[] = [];
+  const index = new SampleIndex();
   const write = async (chunk: Uint8Array) => {
+    index.watch(chunk);
     chunks.push(chunk);
   };
   const containers: Partial<Record<Side, Container>> =
@@ -173,7 +187,17 @@ async function merge(pair: Pair): Promise<void> {
   if (pair.audio.length) sides.audio = passSide(pair.audio, pair.audioDurations);
   await mergePass(merger, sides, new AbortController().signal, { after: () => {} });
   await merger.finish();
-  writeFileSync(pair.out, Buffer.concat(chunks));
+  const fragmented = Buffer.concat(chunks);
+  writeFileSync(fragmentedPath(pair.out), fragmented);
+  const plain = index.plain();
+  if (!plain) {
+    writeFileSync(pair.out, fragmented);
+    return index.refused ?? 'nothing to index';
+  }
+  const file = Buffer.concat([fragmented, plain.moov]);
+  file.set(plain.head, 0);
+  writeFileSync(pair.out, file);
+  return null;
 }
 
 function wslPath(winPath: string): string {
@@ -217,6 +241,37 @@ function streams(file: string): { type: string; start: number }[] {
   return (parsed.streams ?? []).map((s) => ({ type: s.codec_type ?? '', start: Number(s.start_time) }));
 }
 
+/** One line per packet of stream `index`: pts, dts, size, flags and the hash of its bytes. */
+function packets(file: string, index: number): string[] {
+  return run('ffprobe', ['-v', 'error', '-select_streams', String(index), '-show_entries', 'packet=pts,dts,size,flags,data_hash', '-show_data_hash', 'md5', '-of', 'csv=p=0', wslPath(file)])
+    .split('\n')
+    .filter((l) => l.trim())
+    .map(packetLine);
+}
+
+/**
+ * A packet line reduced to pts, dts, size, keyframe or not, and hash. ffprobe says in two ways that the
+ * edit list cuts a packet off (AAC priming): side data in a fragmented file, the discard flag in a plain one.
+ */
+function packetLine(line: string): string {
+  const [pts, dts, size, flags = '', hash] = line.trim().split(',');
+  return [pts, dts, size, flags[0], hash].join(',');
+}
+
+/** Top level box types of a file, from its first bytes on. */
+function topBoxes(file: string): string[] {
+  const data = readFileSync(file);
+  const out: string[] = [];
+  for (let pos = 0; pos + 8 <= data.byteLength; ) {
+    let size = data.readUInt32BE(pos);
+    if (size === 1) size = Number(data.readBigUInt64BE(pos + 8));
+    if (size < 8) break;
+    out.push(data.toString('latin1', pos + 4, pos + 8));
+    pos += size;
+  }
+  return out;
+}
+
 /** How many entries of `got` equal `want` at the same index. */
 function matching(got: string[], want: string[]): number {
   return got.filter((g, i) => g === want[i]).length;
@@ -253,14 +308,30 @@ async function main() {
   const refPackets = audioPackets(join(media, 'src', '720.mp4'));
 
   for (const pair of pairs()) {
+    let refused: string | null = null;
     try {
-      await merge(pair);
+      refused = await merge(pair);
     } catch (e) {
       check(`${pair.name} merge`, () => ({ ok: false, detail: errorText(e) }));
       continue;
     }
     const withAudio = pair.kind !== 'ts-video-only';
     console.log(`${pair.name}: ${pair.video.length} video and ${pair.audio.length} audio segments ${withAudio ? 'merged' : 'written'} into ${pair.out}`);
+
+    check(`${pair.name} plain MP4`, () => {
+      if (refused) return { ok: false, detail: `left fragmented: ${refused}` };
+      const top = topBoxes(pair.out).join(' ');
+      if (top !== 'ftyp free mdat moov') return { ok: false, detail: `top level boxes are ${top}` };
+      const counts: string[] = [];
+      for (const [index, s] of streams(pair.out).entries()) {
+        const want = packets(fragmentedPath(pair.out), index);
+        const got = packets(pair.out, index);
+        const same = matching(got, want);
+        if (got.length !== want.length || same !== want.length) return { ok: false, detail: `${s.type}: ${same} of ${want.length} packets as in the fragmented file (${got.length} in the plain one)` };
+        counts.push(`${want.length} ${s.type}`);
+      }
+      return { ok: true, detail: `ftyp free mdat moov, and ${counts.join(' and ')} packets with the timestamps, flags and bytes of the fragmented file` };
+    });
 
     check(`${pair.name} streams`, () => {
       const found = streams(pair.out);

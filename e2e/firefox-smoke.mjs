@@ -46,6 +46,19 @@ async function ensureServer() {
 function wslPath(p) {
   return process.platform === 'win32' ? p.replace(/^([A-Za-z]):\\/, (_, d) => `/mnt/${d.toLowerCase()}/`).replace(/\\/g, '/') : p;
 }
+/** Top level box types of an MP4. */
+function topBoxes(file) {
+  const data = readFileSync(file);
+  const out = [];
+  for (let pos = 0; pos + 8 <= data.byteLength; ) {
+    let size = data.readUInt32BE(pos);
+    if (size === 1) size = Number(data.readBigUInt64BE(pos + 8));
+    if (size < 8) break;
+    out.push(data.toString('latin1', pos + 4, pos + 8));
+    pos += size;
+  }
+  return out;
+}
 function frameHashes(file) {
   const args = ['-hide_banner', '-loglevel', 'error', '-i', wslPath(file), '-map', '0:v', '-f', 'framemd5', '-'];
   const out = process.platform === 'win32' ? execFileSync('wsl', ['-u', 'trevor', '--', 'ffmpeg', ...args], { encoding: 'utf8', maxBuffer: 1 << 26 }) : execFileSync('ffmpeg', args, { encoding: 'utf8', maxBuffer: 1 << 26 });
@@ -258,6 +271,10 @@ async function main() {
       }
       if (!saved.endsWith(filename)) failures.push(`${page}: saved as ${saved}, expected ${filename}`);
       const file = saved;
+      // Saved as a plain MP4, which players can seek in, not as the fragments it was written as.
+      const top = topBoxes(file).join(' ');
+      console.log(`  boxes ${top}`);
+      if (top !== 'ftyp free mdat moov') failures.push(`${page}: saved with top level boxes ${top}, expected ftyp free mdat moov`);
       const got = frameHashes(file);
       const want = refHashes('720');
       const same = got.length === want.length && got.every((h, i) => h === want[i]);

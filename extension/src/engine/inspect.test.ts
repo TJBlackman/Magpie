@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Candidate, Inspection, Job } from '../core/types';
 import { Engine } from './engine';
 import { boxes, startOf, trackTimescales } from './mux';
+import { fragmentsWithin } from './plain';
 import type { Platform } from './platform';
 
 const BASE = 'https://cdn.example/show/';
@@ -313,7 +314,8 @@ describe('record: live DASH in memory', () => {
 
   /** Top level box types of a saved part, and where its first fragment starts on the file's own clock. */
   async function describePart(blob: Blob): Promise<{ types: string[]; start: number | null }> {
-    const data = new Uint8Array(await blob.arrayBuffer());
+    // Saved as a plain MP4; the fragments it was written as are still inside its mdat.
+    const data = fragmentsWithin(new Uint8Array(await blob.arrayBuffer()));
     const top = [...boxes(data, 0, data.byteLength)];
     const moov = top.find((b) => b.type === 'moov')!;
     const moof = top.find((b) => b.type === 'moof')!;

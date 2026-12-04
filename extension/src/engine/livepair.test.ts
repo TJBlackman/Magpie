@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Candidate, Inspection, Job } from '../core/types';
 import { Engine } from './engine';
 import { boxes, trackHandlers, trackTimescales } from './mux';
+import { fragmentsWithin } from './plain';
 import type { Platform } from './platform';
 
 const media = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..', 'testsite', 'public', 'media');
@@ -140,9 +141,14 @@ interface Fragment {
   start: number;
 }
 
-/** The tracks of a saved file and its fragments in file order. */
+/**
+ * The tracks of a saved file and its fragments in file order. The file is saved as a plain MP4, with the
+ * fragments it was written as still inside its mdat, and their times are how these tests tell what was recorded.
+ */
 async function describeFile(blob: Blob): Promise<{ tracks: string[]; fragments: Fragment[] }> {
-  const data = new Uint8Array(await blob.arrayBuffer());
+  const saved = new Uint8Array(await blob.arrayBuffer());
+  expect([...boxes(saved, 0, saved.byteLength)].map((b) => b.type)).toEqual(['ftyp', 'free', 'mdat', 'moov']);
+  const data = fragmentsWithin(saved);
   const top = [...boxes(data, 0, data.byteLength)];
   const moov = top.find((b) => b.type === 'moov')!;
   const init = data.subarray(0, moov.end);

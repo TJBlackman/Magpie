@@ -210,10 +210,24 @@ Measured with a throwaway soak harness that replays streams at 60x through the r
 2. The popup asks the engine to inspect a candidate. For a master playlist or an MPD it returns the variants sorted by bandwidth.
 3. The engine fetches segments 4 at a time, never more than 12 ahead of the writer, decrypts AES-128 if present, and appends them in order to a file in OPFS. TS segments go through mux.js and come out as fragmented MP4. fMP4 segments are written as is after the init segment. A separate audio track is fetched alongside, 2 at a time, and interleaved into the same file.
 4. Before fetching, the engine asks the background to set a Referer and Origin rule for the CDN host (declarativeNetRequest session rule on Chrome scoped to the extension's own requests, blocking `onBeforeSendHeaders` on Firefox). Cookies go along because fetches use `credentials: include` and the extension has host permission.
-5. The finished OPFS file becomes a blob URL and goes to `downloads.download`. The OPFS copy is deleted five minutes later.
+5. When the last byte is in, the file is finished as a plain MP4 (see below). It becomes a blob URL and goes to `downloads.download`. The OPFS copy is deleted five minutes later.
 6. The engine reports the finished job to the background, which adds it to history, and the job leaves the Downloads list. In Chrome that is a message from the offscreen document, which has no storage API.
 
 Chrome's service worker can be killed any time, so the engine lives in an offscreen document, which Chrome keeps alive. Firefox builds as MV2 with a persistent background page for the same reason, and because MV2 grants host permissions at install instead of asking per site.
+
+### Saved files are plain MP4
+
+A job is written as fragmented MP4, because that form can be appended to for hours and is a playable file wherever it stops. It is saved as a plain MP4, because that is the form players seek in.
+
+VLC 3 reads a track's decode time (`tfdt`) only from the first `moof` after a seek. In a file whose video and audio have a `moof` each, the track in the second `moof` keeps the time it had before the seek, and VLC drops every one of its samples as late: no sound after a scrub, and a picture that stutters while it waits. Recordings with separate audio were saved that way in 0.10.0. On a 9 minute recording, VLC played 326 audio buffers before the first seek and none after it.
+
+`SampleIndex` (`src/engine/plain.ts`) reads every `moof` as it is written and keeps each sample's size, duration, composition offset, keyframe flag and place in the file. When the job ends, `OutputFile.finish` appends a `moov` with those tables (`stts`, `ctts`, `stss`, `stsc`, `stsz`, `stco` or `co64`) and overwrites the init segment with a `free` box and the header of one `mdat` that runs to the new `moov`. The file is then `ftyp`, `free`, `mdat`, `moov`. No sample moves: the fragments stay inside the `mdat` as bytes nothing points at. Finishing a 242 MB recording at 1080p60 is two writes, 547 KB of tables and 1.1 KB over the init. The index holds about 4 MB per recorded hour at 60 frames a second.
+
+- A track that starts later than the other keeps its offset as an empty edit. A gap between fragments lengthens the last sample before it, and an overlap shortens it.
+- The file stays fragmented when the index cannot follow it: a second init segment partway (an on demand playlist that switches `EXT-X-MAP`), a `moof` that points outside the `mdat` after it, a video with no keyframe marked. It still plays.
+- A file fetched whole (the `file` kind) is saved byte for byte and never indexed.
+- `node extension/scripts/plain-check.ts <file.mp4>` does the same to a file already saved: it writes `<name>.plain.mp4` beside it and compares every packet of the two with ffprobe (timestamps, sizes, keyframe flags, bytes). That makes a recording from 0.10.0 or older seekable.
+- `pnpm --dir extension merge:check` finishes each fixture merge this way too and compares it with the fragmented bytes.
 
 ## Test fixtures
 

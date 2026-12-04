@@ -13,6 +13,7 @@ import { fetchBytes, fetchRange, fetchText, HttpError, orderedPool, RangeIgnored
 import { Merger, mergePass, PARALLEL, SIDES, WINDOW, type Container, type PassSide } from './merge';
 import { boxes, passthroughSink, patchDurations, sniffContainer, trackHandlers, tsSink, tsStreamTypes, type Side, type Sink, type Write } from './mux';
 import type { Platform } from './platform';
+import { SampleIndex } from './plain';
 import { OutputFile } from './store';
 import { FILE_SAMPLE, SEGMENT_CAP, THUMB_TIMEOUT, fetchPrefix, frameFromMp4 } from './thumbnail';
 import { withoutThumb } from '../core/thumbs';
@@ -816,7 +817,9 @@ export class Engine {
   }
 
   private async run(job: Job, candidate: Candidate, variant: Variant, prefetched: MediaPlaylist | undefined, dash: DashPlan | undefined, signal: AbortSignal, stop: StopFlag) {
-    let out = new OutputFile(`${job.id}.bin`);
+    // A stream is put together here, as fragmented MP4, and saved as a plain one. A file is saved as the server has it.
+    const indexed = () => (job.kind === 'file' ? null : new SampleIndex());
+    let out = new OutputFile(`${job.id}.bin`, indexed());
     let part = 1;
     /** Bytes in parts already saved, so job.bytes keeps counting across parts. */
     let savedBytes = 0;
@@ -832,7 +835,7 @@ export class Engine {
           await this.save(out, withPart(job.filename, part), job.id);
           savedBytes += out.bytes;
           part++;
-          out = new OutputFile(`${job.id}.${part}.bin`);
+          out = new OutputFile(`${job.id}.${part}.bin`, indexed());
           await out.open();
         },
       };
@@ -926,6 +929,8 @@ export class Engine {
       if (part > 1 && out.bytes === 0) await out.abort();
       else {
         const saved = await this.save(out, part > 1 ? withPart(job.filename, part) : job.filename, job.id);
+        // The sample tables a plain MP4 ends with are part of the file's size.
+        job.bytes = savedBytes + out.bytes;
         if (job.kind === 'file' && !candidate.mime.startsWith('image/')) secs = await mp4Duration(saved.file);
       }
       // The job stays 'saving' until history has the entry, then leaves the list:
