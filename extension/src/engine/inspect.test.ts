@@ -5,6 +5,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Candidate, Inspection, Job } from '../core/types';
+import { DEFAULT_SETTINGS } from '../core/settings';
 import { Engine } from './engine';
 import { boxes, startOf, trackTimescales } from './mux';
 import { fragmentsWithin } from './plain';
@@ -308,6 +309,7 @@ describe('record: live DASH in memory', () => {
   const revoked = URL.revokeObjectURL;
 
   afterEach(() => {
+    vi.useRealTimers();
     URL.createObjectURL = created;
     URL.revokeObjectURL = revoked;
   });
@@ -328,7 +330,7 @@ describe('record: live DASH in memory', () => {
    * window. `manifest` answers each fetch of the MPD, the inspection's first;
    * `fileFor` names the fixture file a media URL gets.
    */
-  async function record(manifest: (reload: number) => string, fileFor = (url: string) => url.slice(url.lastIndexOf('/') + 1), partBytes?: number) {
+  async function record(manifest: (reload: number) => string, fileFor = (url: string) => url.slice(url.lastIndexOf('/') + 1), partBytes?: number, waitForRestart = false) {
     // No OPFS: the recording is held in memory, and saved in parts past partBytes.
     Object.defineProperty(navigator, 'storage', { configurable: true, value: { persist: async () => false, getDirectory: async () => Promise.reject(new Error('no OPFS here')) } });
     vi.spyOn(console, 'warn').mockImplementation(() => {});
@@ -365,12 +367,33 @@ describe('record: live DASH in memory', () => {
         return true;
       },
     };
-    const engine = partBytes === undefined ? new Engine(host) : new Engine(host, partBytes);
+    const engine = new Engine(host, partBytes);
+    engine.configure({ ...DEFAULT_SETTINGS, waitForRestart });
     const started = await engine.start(candidate(LIVE_URL, { pageTitle: 'Cam' }), 'v0');
     expect(started.ok && started.value.live).toBe(true);
     const failed = await over;
     return { failed, saved, notes: [...notes].join(' ') };
   }
+
+  it.skipIf(noFixture)('waits through a static MPD, rejoins the same programme on a new clock, then saves once', async () => {
+    vi.useFakeTimers();
+    const start = Date.now();
+    const recording = record(() => {
+      const elapsed = Date.now() - start;
+      return elapsed === 0 || elapsed === 121_000 ? live() : ended();
+    }, undefined, undefined, true);
+    let savedAt: number | undefined;
+    void recording.then(() => (savedAt = Date.now()));
+    await vi.advanceTimersByTimeAsync(420_000);
+    expect(savedAt).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(5000);
+    const { failed, saved } = await recording;
+    expect(failed?.error).toBeUndefined();
+    expect(saved).toHaveLength(1);
+    // Two video/audio pairs on each clock, no duplicates from repeated static MPDs.
+    const part = await describePart(saved[0]!.blob);
+    expect(part.types.filter((t) => t === 'moof')).toHaveLength(8);
+  });
 
   it.skipIf(noFixture)('starts the next part with the joined init again and its own time 0 (Merger.restart)', async () => {
     // The MPD turns static on the recorder's first reload, so one pass records both segments of each side and the

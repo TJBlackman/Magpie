@@ -224,6 +224,8 @@ export interface PassSide {
 }
 
 export interface PassHooks {
+  /** Stop a live pass at a failed segment, leaving both cursors for the next reload. */
+  missing?(side: Side, index: number): void;
   /** Before a segment's fragments are written. */
   before?(side: Side, index: number): Promise<void>;
   /** After a segment was written (`pushed`) or left out, in the order they go out. */
@@ -297,6 +299,17 @@ export async function mergePass(merger: Merger, sides: Partial<Record<Side, Pass
     while (v || a) {
       const side: Side = v && (!a || startOf('video', v.index) <= startOf('audio', a.index)) ? 'video' : 'audio';
       const next = (side === 'video' ? v : a)!;
+      if (hooks.missing) {
+        // Don't write the picture if its audio failed (or vice versa).
+        // An earlier segment on the healthy side can still be written.
+        for (const s of SIDES) {
+          const head = s === 'video' ? v : a;
+          if (head?.fragments === null && startOf(s, head.index) <= startOf(side, next.index) + TRIM_SLACK) {
+            hooks.missing(s, head.index);
+            return;
+          }
+        }
+      }
       if (next.fragments) {
         await hooks.before?.(side, next.index);
         for (const fragment of next.fragments) await merger.push(side, fragment, { video: v?.fragments, audio: a?.fragments });

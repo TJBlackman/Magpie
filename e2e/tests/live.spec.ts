@@ -22,7 +22,9 @@ for (const churn of ['cachebust', 'msn']) {
   });
 }
 
-async function startRecording(popup: Page, prefix = '/live/', manifest = 'master.m3u8') {
+async function startRecording(popup: Page, prefix = '/live/', manifest = 'master.m3u8', waitForRestart = false) {
+  // The finite fixtures normally exercise immediate saving at the end.
+  if (!waitForRestart) await popup.evaluate(() => chrome.storage.local.set({ settings: { waitForRestart: false } }));
   const sheet = await openCandidate(popup, [prefix, manifest]);
   await expect(sheet).toContainText('Starts about 30 seconds back', { timeout: 15_000 });
   const start = sheet.getByTestId('start');
@@ -131,6 +133,27 @@ test('live with the sound in its own playlist: the recording has the video and t
   expect(start).toBeLessThan(0.1);
   expect(duration).toBeGreaterThan(19.9);
   expect(duration).toBeLessThan(20.2);
+});
+
+test('live: an early end signal and restart produce one complete MP4, Stop saves during the final wait', async ({ magpie }) => {
+  const page = await magpie.context.newPage();
+  await playAndWait(page, '/live.html?src=altaudio&interrupt=1');
+  const popup = await magpie.popup();
+  const job = await startRecording(popup, '/live-alt/', 'playlist.m3u8', true);
+  const waiting = job.getByTestId('job-note');
+  await expect(waiting).toContainText('Reconnecting until', { timeout: 15_000 });
+  await expect(job.getByTestId('job-status')).toContainText('0:12 recorded');
+  await expect(job.getByTestId('job-status')).toContainText('0:16 recorded', { timeout: 15_000 });
+  await expect(waiting.filter({ hasText: 'Reconnecting until' })).toHaveCount(0);
+  await expect(job.getByTestId('job-status')).toContainText('0:20 recorded', { timeout: 15_000 });
+  await expect(waiting).toContainText('Reconnecting until');
+  await job.getByRole('button', { name: 'Stop and save' }).click();
+  const { jobId } = await finished(popup);
+  const file = await magpie.exportJob(popup, jobId, 'live-restart.mp4');
+  expectFramesMatch(file, '720');
+  expectAudioMatch(file);
+  expectAvPair(file);
+  expect(probeTimes(file).duration).toBeCloseTo(20, 0);
 });
 
 test('live with the sound in its own playlist: Stop saves both tracks of what was recorded', async ({ magpie }) => {

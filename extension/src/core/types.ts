@@ -194,6 +194,8 @@ export interface Job {
   live?: boolean;
   /** Seconds of media saved so far (live recordings). */
   duration?: number;
+  /** While reconnecting, the time at which Magpie will save what it has. */
+  retryUntil?: number;
   /** Something the user should know that is not an error, e.g. a gap in a recording. */
   note?: string;
   error?: string;

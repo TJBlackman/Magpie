@@ -3,6 +3,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Candidate, Inspection, Job } from '../core/types';
+import { DEFAULT_SETTINGS } from '../core/settings';
 import { Engine } from './engine';
 import { boxes, trackHandlers, trackTimescales } from './mux';
 import { fragmentsWithin } from './plain';
@@ -172,7 +173,7 @@ async function describeFile(blob: Blob): Promise<{ tracks: string[]; fragments: 
 const starts = (fragments: Fragment[], track: 'video' | 'audio') => fragments.filter((f) => f.track === track).map((f) => Math.round(f.start * 100) / 100);
 
 /** Inspect `c`, then record its first quality, held in memory as in a Firefox private window, until the job is saved or fails. */
-async function record(c: Candidate, opts: { partBytes?: number; freshUrl?: Platform['freshUrl'] } = {}) {
+async function record(c: Candidate, opts: { partBytes?: number; freshUrl?: Platform['freshUrl']; defaults?: boolean; onJob?: (job: Job, engine: Engine) => void } = {}) {
   const saved: { filename: string; blob: Blob }[] = [];
   const blobs = new Map<string, Blob>();
   URL.createObjectURL = (blob: Blob | MediaSource) => {
@@ -193,6 +194,7 @@ async function record(c: Candidate, opts: { partBytes?: number; freshUrl?: Platf
         last = job;
         if (job.note) notes.add(job.note);
         if (job.state === 'error') finish(job);
+        opts.onJob?.(job, engine);
       }
     },
     archive: async () => {
@@ -201,7 +203,8 @@ async function record(c: Candidate, opts: { partBytes?: number; freshUrl?: Platf
     },
     freshUrl: opts.freshUrl,
   };
-  const engine = new Engine(host, opts.partBytes, { silentMs: 1500, relocateMs: 100, staleMs: 300, holdMs: 200 });
+  const engine = new Engine(host, opts.partBytes, opts.defaults ? undefined : { silentMs: 1500, relocateMs: 100, staleMs: 300, holdMs: 200 });
+  if (!opts.defaults) engine.configure({ ...DEFAULT_SETTINGS, waitForRestart: false });
   const inspected = await engine.inspect(c);
   if (!inspected.ok) throw new Error(inspected.error);
   const started = await engine.start(c, 'v0');
@@ -216,6 +219,7 @@ describe('a live HLS stream with its sound in a playlist of its own', () => {
     vi.spyOn(console, 'warn').mockImplementation(() => {});
   });
   afterEach(() => {
+    vi.useRealTimers();
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
@@ -392,6 +396,117 @@ describe('a live HLS stream with its sound in a playlist of its own', () => {
     expect((await describeFile(saved[0]!.blob)).tracks).toEqual(['soun', 'vide']);
   });
 
+  for (const outage of ['both', 'audio', 'end signal', 'frozen'] as const) {
+    it.skipIf(noFixture)(`resumes after nearly five minutes with no repeated footage (${outage})`, async () => {
+      vi.useFakeTimers();
+      const s = stream();
+      const begin = Date.now();
+      const held = new Map<string, string>();
+      vi.stubGlobal('fetch', async (url: string) => {
+        const side = url.includes('_vo_') ? 'video' : url.includes('_ao_') ? 'audio' : null;
+        if (!side) return s.fetch(url);
+        // Even a freshly issued master points to the same stopped broadcast.
+        if (s.fetched.audio.length >= 2 && Date.now() - begin < 296_000) {
+          if (outage === 'both' || (outage === 'audio' && side === 'audio')) return new Response('', { status: 404 });
+          return new Response(held.get(side)! + (outage === 'end signal' ? '#EXT-X-ENDLIST\n' : ''));
+        }
+        const body = (await (await s.fetch(url)).text()).replace('DURATION:0.05', 'DURATION:4');
+        held.set(side, body);
+        return new Response(body);
+      });
+      const deadlines = new Set<number>();
+      const recording = record(candidate(MASTER), {
+        defaults: true,
+        onJob: (j, engine) => {
+          if (j.retryUntil) deadlines.add(j.retryUntil);
+          if (j.retryUntil && j.segmentsDone === CLIP) engine.stop(j.id);
+        },
+      });
+      await vi.advanceTimersByTimeAsync(290_000);
+      expect(deadlines.size).toBe(1);
+      expect([...deadlines][0]! - begin).toBeGreaterThanOrEqual(300_000);
+      expect(s.fetched.video).toEqual([FIRST, FIRST + 1]);
+      expect(s.fetched.audio).toEqual(s.fetched.video);
+      await vi.advanceTimersByTimeAsync(30_000);
+      const { failed, saved, job } = await recording;
+      expect(failed).toBeUndefined();
+      expect(job.retryUntil).toBeUndefined();
+      expect(saved).toHaveLength(1);
+      expect(s.fetched.video).toEqual(Array.from({ length: CLIP }, (_, i) => FIRST + i));
+      expect(s.fetched.audio).toEqual(s.fetched.video);
+      const { fragments } = await describeFile(saved[0]!.blob);
+      for (const side of ['video', 'audio'] as const) {
+        const timeline = starts(fragments, side);
+        expect(timeline).toHaveLength(CLIP);
+        timeline.forEach((t, i) => expect(Math.abs(t - i * 4)).toBeLessThan(0.1));
+      }
+    });
+  }
+
+  it.skipIf(noFixture)('joins both tracks at the last frame when the live window moved past the outage', async () => {
+    vi.useFakeTimers();
+    const s = stream({ length: 9 });
+    const start = Date.now();
+    vi.stubGlobal('fetch', async (url: string) => {
+      if (!url.includes('_vo_') && !url.includes('_ao_')) return s.fetch(url);
+      // Video advances during a minute of unavailable audio. The last
+      // window holds segments 5 through 8, on a clock that starts over.
+      if (url.includes('_ao_') && s.fetched.audio.length >= 2 && Date.now() - start < 60_000) {
+        return new Response('', { status: 404 });
+      }
+      const body = (await (await s.fetch(url)).text()).replace('DURATION:0.05', 'DURATION:4');
+      // A republished stream may start counting from zero and omit the cut.
+      return new Response(Date.now() - start < 60_000 ? body : body.replace(/MEDIA-SEQUENCE:\d+/, 'MEDIA-SEQUENCE:0').replace('#EXT-X-DISCONTINUITY\n', ''));
+    });
+    const recording = record(candidate(MASTER), {
+      defaults: true,
+      onJob: (j, engine) => {
+        if (j.retryUntil && j.segmentsDone === 6) engine.stop(j.id);
+      },
+    });
+    await vi.advanceTimersByTimeAsync(70_000);
+    const { failed, saved, job } = await recording;
+    expect(failed).toBeUndefined();
+    expect(saved).toHaveLength(1);
+    expect(job.duration).toBe(24);
+    expect(s.fetched.video).toEqual([0, 1, 5, 6, 7, 8].map((n) => FIRST + n));
+    expect(s.fetched.audio).toEqual(s.fetched.video);
+    const { fragments } = await describeFile(saved[0]!.blob);
+    for (const side of ['video', 'audio'] as const) {
+      const times = starts(fragments, side);
+      expect(times).toHaveLength(6);
+      times.forEach((t, i) => expect(Math.abs(t - i * 4)).toBeLessThan(0.1));
+    }
+  });
+
+  it.skipIf(noFixture)('Stop interrupts a hanging retry and saves the original file immediately', async () => {
+    vi.useFakeTimers();
+    const s = stream();
+    let stop: (() => void) | undefined;
+    let hung = false;
+    vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+      if (s.fetched.audio.length < 2) return s.fetch(url);
+      if (url === MASTER || !stop) return new Response('', { status: 404 });
+      hung = true;
+      return new Promise<Response>((_, reject) => init.signal!.addEventListener('abort', () => reject(init.signal!.reason)));
+    });
+    const recording = record(candidate(MASTER), {
+      defaults: true,
+      onJob: (j, engine) => {
+        if (j.retryUntil) stop = () => engine.stop(j.id);
+      },
+    });
+    await vi.advanceTimersByTimeAsync(200);
+    expect(hung).toBe(true);
+    stop!();
+    await vi.advanceTimersByTimeAsync(1);
+    const { failed, saved, job } = await recording;
+    expect(failed).toBeUndefined();
+    expect(job.duration).toBe(8);
+    expect(saved).toHaveLength(1);
+    expect((await describeFile(saved[0]!.blob)).tracks).toEqual(['soun', 'vide']);
+  });
+
   it.skipIf(noFixture)('ends and saves what it has when the sound stops answering for good', async () => {
     const s = stream({ length: 400, audioGoneAt: 3 });
     vi.stubGlobal('fetch', s.fetch);
@@ -404,15 +519,14 @@ describe('a live HLS stream with its sound in a playlist of its own', () => {
     expect(starts(file.fragments, 'audio').length).toBeGreaterThan(0);
   });
 
-  it.skipIf(noFixture)('ends soon, and says why, when the sound is refused segment after segment while its playlist still loads', async () => {
+  it.skipIf(noFixture)('saves both tracks at the timeout when the sound is refused while its playlist still loads', async () => {
     const s = stream({ length: 400, audioRefusedFrom: FIRST + 2 });
     vi.stubGlobal('fetch', s.fetch);
     const { failed, saved, job } = await record(candidate(MASTER));
     expect(failed?.error).toBeUndefined();
     expect(saved).toHaveLength(1);
     expect(job.note).toMatch(/sound stopped answering, so the recording ended there/);
-    // staleMs of a picture without sound at the most, not the 400 segments the stream runs.
-    expect(job.segmentsDone).toBeLessThan(100);
+    expect(job.segmentsDone).toBe(2);
     expect(s.fetched.audio).toEqual([FIRST, FIRST + 1]);
   });
 

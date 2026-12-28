@@ -134,6 +134,9 @@ export function JobRow({ job, thumbs, onRetry, inset, card, compact }: { job: Jo
   const pct = jobProgress(job);
   const rate = useRate(job.bytes, job.state === 'downloading');
   const recording = !!job.live && job.state === 'downloading';
+  const note = recording && job.retryUntil
+    ? `Reconnecting until ${new Date(job.retryUntil).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit', second: '2-digit' })}. Stop saves now.`
+    : job.note;
   const rendition = shortVariant(job.variantLabel) || fmtHeight(job.height);
   const chip = recording ? (
     <span className="relative flex size-2 shrink-0" aria-hidden="true">
@@ -240,9 +243,9 @@ export function JobRow({ job, thumbs, onRetry, inset, card, compact }: { job: Jo
         </span>
         {fix}
       </div>
-    ) : job.note ? (
-      <p data-testid="job-note" className="truncate text-[11.5px] text-mute" title={job.note}>
-        {job.note}
+    ) : note ? (
+      <p data-testid="job-note" className="truncate text-[11.5px] text-mute" title={note} role="status">
+        {note}
       </p>
     ) : undefined;
     return (
@@ -323,9 +326,9 @@ export function JobRow({ job, thumbs, onRetry, inset, card, compact }: { job: Jo
             }
           />
           )}
-          {job.note && (
-            <div data-testid="job-note" className="mt-2">
-              <Callout tone="info">{job.note}</Callout>
+          {note && (
+            <div data-testid="job-note" className="mt-2" role="status">
+              <Callout tone="info">{note}</Callout>
             </div>
           )}
     </>

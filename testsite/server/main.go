@@ -509,6 +509,12 @@ func (a *altLiveSim) playlist(w http.ResponseWriter, stream, session, kind strin
 
 	// The video sets the pace; the audio lists as many, and all it has once the video is complete.
 	n := 2 + int(time.Since(start)/(target*time.Second))
+	// Simulate a broadcaster going offline after segment 3, then restarting
+	// on the same channel. The player sees a real ENDLIST during the break.
+	interrupted := strings.HasPrefix(stream, "interrupt-") && n >= 3
+	if interrupted {
+		n = max(3, n-2)
+	}
 	ended := n >= len(video.names)
 	if ended || n > len(side.names) {
 		n = len(side.names)
@@ -531,7 +537,7 @@ func (a *altLiveSim) playlist(w http.ResponseWriter, stream, session, kind strin
 		}
 		at += side.secs[i]
 	}
-	if ended {
+	if ended || (interrupted && n == 3) {
 		b.WriteString("#EXT-X-ENDLIST\n")
 	} else {
 		fmt.Fprintf(&b, "#EXT-X-RENDITION-REPORT:URI=\"chunklist_session%s_%s_cmaf.m3u8\",LAST-MSN=%d,LAST-PART=0\n", session, other, n-1)

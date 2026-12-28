@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { parseHls, type HlsSegment, type MediaPlaylist } from '../core/hls';
 import type { Candidate, Job } from '../core/types';
+import { DEFAULT_SETTINGS } from '../core/settings';
 import { Engine, resumeAt, sameVariant } from './engine';
 import { fetchIdle } from './fetcher';
 import type { Platform } from './platform';
@@ -73,7 +74,7 @@ function candidate(url: string): Candidate {
 }
 
 /** Record `url` held in memory, as in a Firefox private window, until the job is saved or fails. */
-async function record(url: string, freshUrl?: Platform['freshUrl']) {
+async function record(url: string, opts: { freshUrl?: Platform['freshUrl']; waitForRestart?: boolean; defaultTiming?: boolean } = {}) {
   const saved: { filename: string; blob: Blob }[] = [];
   const blobs = new Map<string, Blob>();
   URL.createObjectURL = (blob: Blob | MediaSource) => {
@@ -100,9 +101,10 @@ async function record(url: string, freshUrl?: Platform['freshUrl']) {
       finish();
       return true;
     },
-    freshUrl,
+    freshUrl: opts.freshUrl,
   };
-  const engine = new Engine(host, undefined, { silentMs: 1500, relocateMs: 100, staleMs: 300, holdMs: 200 });
+  const engine = new Engine(host, undefined, opts.defaultTiming ? undefined : { silentMs: 1500, relocateMs: 100, staleMs: 300, holdMs: 200 });
+  engine.configure({ ...DEFAULT_SETTINGS, waitForRestart: opts.waitForRestart ?? false });
   const started = await engine.start(candidate(url), 'v0');
   expect(started.ok).toBe(true);
   const failed = await over;
@@ -115,6 +117,7 @@ describe('a live HLS recording that loses its playlist', () => {
     vi.spyOn(console, 'warn').mockImplementation(() => {});
   });
   afterEach(() => {
+    vi.useRealTimers();
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
     fetchIdle.ms = 15_000;
@@ -148,9 +151,11 @@ describe('a live HLS recording that loses its playlist', () => {
     const s = stream({ expireAt: 5 });
     vi.stubGlobal('fetch', s.fetch);
     let asked = 0;
-    const { failed, notes, job } = await record(s.url('t1'), async () => {
-      asked++;
-      return s.url('t2');
+    const { failed, notes, job } = await record(s.url('t1'), {
+      freshUrl: async () => {
+        asked++;
+        return s.url('t2');
+      },
     });
     expect(failed?.error).toBeUndefined();
     expect(asked).toBeGreaterThan(0);
@@ -179,6 +184,58 @@ describe('a live HLS recording that loses its playlist', () => {
     expect(job.note).toMatch(/stopped answering, so the recording ended there/);
     // Not after six quick failures, as before: it rode out silentMs (1.5 s here) first.
     expect(Date.now() - t0).toBeGreaterThanOrEqual(1500);
+  });
+
+  it.skipIf(noFixture)('rejoins a single playlist after a temporary end, then saves once when the final end persists', async () => {
+    vi.useFakeTimers();
+    const s = stream();
+    let hold = '';
+    const start = Date.now();
+    vi.stubGlobal('fetch', async (url: string) => {
+      if (url !== s.url('t1')) return s.fetch(url);
+      if (hold && Date.now() - start < 1200) return new Response(hold);
+      const body = await (await s.fetch(url)).text();
+      if (!hold && s.fetched.size > 0) {
+        hold = body + '#EXT-X-ENDLIST\n';
+        return new Response(hold);
+      }
+      return new Response(body);
+    });
+    const recording = record(MASTER, { waitForRestart: true });
+    let done = false;
+    void recording.then(() => (done = true));
+    await vi.advanceTimersByTimeAsync(2400);
+    expect(s.fetched.size).toBe(LENGTH);
+    expect(done).toBe(false);
+    await vi.advanceTimersByTimeAsync(1000);
+    const { failed, saved, job } = await recording;
+    expect(failed).toBeUndefined();
+    expect(saved).toHaveLength(1);
+    expect([...s.fetched.values()].every((count) => count === 1)).toBe(true);
+    expect(job.segmentsDone).toBe(LENGTH);
+    expect(job.retryUntil).toBeUndefined();
+  });
+
+  it.skipIf(noFixture)('checks for a replacement link in the last second of the five-minute window', async () => {
+    vi.useFakeTimers();
+    const s = stream({ expireAt: 2 });
+    const start = Date.now();
+    vi.stubGlobal('fetch', async (url: string) => {
+      const response = await s.fetch(url);
+      if (!response.ok || !url.includes('.m3u8')) return response;
+      return new Response((await response.text()).replace('DURATION:0.05', 'DURATION:4'));
+    });
+    // First failure at 4 s. The page refreshes its token at 303 s,
+    // just after the last regular lookup and just before the 304 s deadline.
+    const recording = record(s.url('t1'), {
+      freshUrl: async () => s.url(Date.now() - start >= 303_000 ? 't2' : 't1'),
+      defaultTiming: true,
+    });
+    await vi.advanceTimersByTimeAsync(350_000);
+    const { failed, saved, job } = await recording;
+    expect(failed).toBeUndefined();
+    expect(saved).toHaveLength(1);
+    expect(job.segmentsDone).toBe(LENGTH);
   });
 });
 

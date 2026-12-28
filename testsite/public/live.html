@@ -14,7 +14,8 @@
   const prefix = src === 'fmp4' ? '/live-fmp4/' : src === 'ads' ? '/live-ads/' : src === 'altaudio' ? '/live-alt/' : '/live/';
   const video = document.querySelector('video');
   // The separate audio stream's master carries a cache buster, as that kind of player adds one, so its URL does not end in .m3u8.
-  video.dataset.src = prefix + Math.random().toString(36).slice(2) + (src === 'altaudio' ? '/playlist.m3u8?nc=' + Math.random() : '/master.m3u8');
+  const interrupt = new URLSearchParams(location.search).has('interrupt') ? 'interrupt-' : '';
+  video.dataset.src = prefix + interrupt + Math.random().toString(36).slice(2) + (src === 'altaudio' ? '/playlist.m3u8?nc=' + Math.random() : '/master.m3u8');
   if (src === 'altaudio') {
     video.dataset.player = 'hls';
     // A title of its own, so its recording never takes the name of another live page's in the same minute.

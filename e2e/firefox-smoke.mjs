@@ -204,8 +204,8 @@ async function main() {
       // Live first, while it is the only master playlist in the popup's all tabs list.
       ['/live.html', '/master.m3u8', /^Harbor Webcam \[720p\] \d{4}-\d\d-\d\d \d\d\.\d\d\.mp4$/],
       // A live stream whose sound is in a playlist of its own, under a master that renames its playlists on every
-      // read: one row, and the recording holds both tracks.
-      ['/live.html?src=altaudio', '/live-alt/', /^Pier Webcam \[720p\] \d{4}-\d\d-\d\d \d\d\.\d\d\.mp4$/, true],
+      // read. It briefly ends after 12 s, then returns with another 8 s of footage.
+      ['/live.html?src=altaudio&interrupt=1', '/live-alt/', /^Pier Webcam \[720p\] \d{4}-\d\d-\d\d \d\d\.\d\d\.mp4$/, true],
       ['/hls-ts.html', '/media/hls-ts/index.m3u8', 'Harbor at Dusk.mp4'],
       ['/gated.html', '/gated/media/index.m3u8', 'Gated HLS.mp4'],
       ['/hls-fmp4.html', '/media/hls-fmp4/master.m3u8', 'Night Train, multi rendition [720p].mp4'],
@@ -220,6 +220,11 @@ async function main() {
       await driver.wait(async () => driver.executeScript('return window.__magpieReady === true'), 30_000, 'video never started');
 
       await openPopup();
+      // Test immediate saving on the first stream and automatic recovery on the second.
+      const interrupted = page.includes('interrupt=1');
+      if (page.startsWith('/live.html')) {
+        await driver.executeAsyncScript('browser.storage.local.set({settings: {waitForRestart: arguments[0]}}).then(arguments[1]);', interrupted);
+      }
       const row = await driver.wait(until.elementLocated(By.css(`[data-testid="candidate"][data-url*="${urlPart}"]`)), 15_000);
       // One row per stream: the playlists its player loads fold under it, none is offered alone.
       const rows = await driver.findElements(By.css(`[data-testid="candidate"][data-url*="${urlPart}"]`));
@@ -231,6 +236,17 @@ async function main() {
       if (!thumbSrc.startsWith('data:image/jpeg')) failures.push(`${page}: no thumbnail`);
       await (await row.findElement(By.css('button'))).click();
       await startFromSheet();
+      if (interrupted) {
+        await (await driver.findElement(By.xpath("//button[@role='tab' and contains(.,'Downloads')]"))).click();
+        for (const time of ['0:12', '0:20']) {
+          await driver.wait(
+            () => driver.executeScript(`const job = document.querySelector('[data-testid="job"]')?.textContent;
+              return job?.includes(arguments[0] + ' recorded') && job.includes('Reconnecting until');`, time),
+            30_000, `recording never waited for a restart at ${time}`,
+          );
+        }
+        await (await driver.findElement(By.css('[data-testid="job"] button[title="Stop recording and save the file"]'))).click();
+      }
       // A finished job leaves the Downloads list and becomes the newest history row. Hidden tabs stay in the DOM.
       const result = await driver.wait(
         async () => {

@@ -22,7 +22,7 @@ import { withoutThumb } from '../core/thumbs';
 const LIVE_LEAD_IN = 30;
 /**
  * Passes in a row of live DASH that had segments of one side to fetch and
- * loaded none of them, after which the recording ends and saves what it has,
+ * loaded none of them, after which we look for another address,
  * once LIVE_DEAD_MS and LIVE_DEAD_SEGMENTS have passed as well (see
  * LiveCursor.endPass).
  */
@@ -30,7 +30,7 @@ const LIVE_MAX_FAILURES = 6;
 /**
  * How long a live recording rides out a playlist or MPD that fails to load,
  * and how it looks for the stream elsewhere meanwhile (see relocate):
- * `silentMs` of failures in a row end the recording, which saves what it has;
+ * `silentMs` without usable media ends the recording, which saves what it has;
  * after `relocateMs` of failures (at once on an HTTP error, usually an expired
  * token) it looks for the stream's current address, and again every
  * `relocateMs`; and a playlist that answers without anything new for
@@ -47,9 +47,9 @@ export interface LiveTiming {
   staleMs: number;
   holdMs: number;
 }
-const LIVE_TIMING: LiveTiming = { silentMs: 120_000, relocateMs: 10_000, staleMs: 30_000, holdMs: 4000 };
+const LIVE_TIMING: LiveTiming = { silentMs: 5 * 60_000, relocateMs: 10_000, staleMs: 30_000, holdMs: 4000 };
 /**
- * A live DASH side that loads nothing ends the recording only once this much
+ * A live DASH side that loads nothing looks stalled only once this much
  * wall clock has passed too, and this many of its segment durations. Passes
  * run as often as once a second, so six of them alone end a stream whose
  * packager publishes a 7 s segment 6 s after the clock names it.
@@ -126,7 +126,104 @@ interface LiveOutput {
   /** Save the current file as a finished part and open the next one. */
   nextPart(): Promise<void>;
 }
-const LIVE_NOTE = 'Starts about 30 seconds back. Ends when you press "Stop\u00a0and\u00a0save", or when the stream ends.';
+const LIVE_NOTE = 'Starts about 30 seconds back. If the stream drops, Magpie tries to reconnect for up to 5 minutes. Stop saves what you have.';
+
+/**
+ * One deadline per interruption. A new URL, a successful reload of a frozen
+ * playlist and the other track still playing are not a recovery. Only new
+ * media from the missing track counts. Keep the deadline on the job so it
+ * survives closing and reopening the popup.
+ */
+class LiveRecovery {
+  private readonly missing = new Set<Side>();
+  private readonly last = { video: Date.now(), audio: Date.now() };
+  private retrySignal: AbortSignal;
+
+  constructor(
+    private readonly job: Job,
+    private readonly timing: LiveTiming,
+    private readonly emit: () => void,
+    private readonly signal: AbortSignal,
+    private readonly stop: StopFlag,
+  ) {
+    this.retrySignal = signal;
+  }
+
+  get active() {
+    return this.job.retryUntil !== undefined;
+  }
+
+  /** Stop can interrupt a retry, while Cancel still aborts the entire job. */
+  get requestSignal() {
+    return this.active ? this.retrySignal : this.signal;
+  }
+
+  /** Abandon only the network read on Stop. The writer must still finish
+   * the MP4. Cancel continues to propagate through the whole pass. */
+  fetch(read: PassSide['fetch']): PassSide['fetch'] {
+    return async (index, signal) => {
+      // Asked per segment: once the stream is back, the rest of a long pass is no longer held to the deadline.
+      if (!this.active) return read(index, signal);
+      const retry = this.retrySignal;
+      try {
+        return await read(index, AbortSignal.any([signal, retry]));
+      } catch (e) {
+        if (!retry.aborted || this.signal.aborted) throw e;
+        return null;
+      }
+    };
+  }
+
+  async init(map: InitRef) {
+    const signal = this.requestSignal;
+    try {
+      return await fetchBytes(map.uri, { signal, byteRange: map.byteRange });
+    } catch (e) {
+      if (!signal.aborted || this.signal.aborted) throw e;
+      // initState treats network errors as an unreadable init for this pass.
+      throw new TypeError('Stopped waiting for the init segment');
+    }
+  }
+
+  get expired() {
+    return this.job.retryUntil !== undefined && Date.now() >= this.job.retryUntil;
+  }
+
+  waitMs(ms: number) {
+    return this.job.retryUntil === undefined ? ms : Math.max(0, Math.min(ms, this.job.retryUntil - Date.now()));
+  }
+
+  quietMs(side: Side) {
+    return Date.now() - this.last[side];
+  }
+
+  lost(side: Side, since = Date.now()) {
+    this.missing.add(side);
+    if (!this.active) {
+      this.job.retryUntil = since + this.timing.silentMs;
+      // Allow the poll at the deadline to answer, but don't spend another
+      // round of idle timeouts on an unresponsive server.
+      const timeout = AbortSignal.timeout(Math.max(0, this.job.retryUntil - Date.now()) + 1000);
+      this.retrySignal = AbortSignal.any([this.signal, this.stop.controller.signal, timeout]);
+      this.emit();
+    }
+  }
+
+  checkStale(side: Side, targetMs: number) {
+    const limit = Math.max(this.timing.staleMs, 3 * targetMs);
+    // Checked about once a target duration, so a longer silence is a computer that slept, which used up none of the wait.
+    if (this.quietMs(side) >= limit) this.lost(side, Math.max(this.last[side], Date.now() - limit - targetMs));
+  }
+
+  received(side: Side) {
+    this.last[side] = Date.now();
+    if (this.missing.delete(side) && !this.missing.size) {
+      delete this.job.retryUntil;
+      this.retrySignal = this.signal;
+      this.emit();
+    }
+  }
+}
 
 /**
  * Stop for a live recording: unlike cancel, the job finishes its current step,
@@ -134,10 +231,12 @@ const LIVE_NOTE = 'Starts about 30 seconds back. Ends when you press "Stop\u00a0
  */
 class StopFlag {
   requested = false;
+  readonly controller = new AbortController();
   private wake: (() => void) | null = null;
 
   request(): void {
     this.requested = true;
+    this.controller.abort();
     this.wake?.();
   }
 
@@ -276,6 +375,7 @@ export class Engine {
   /** Jobs waiting for a free slot, oldest first. */
   private queue: Queued[] = [];
   private maxConcurrent = DEFAULT_SETTINGS.maxConcurrent;
+  private waitForRestart = DEFAULT_SETTINGS.waitForRestart;
   /** Latest inspection per candidate. Every new HLS or DASH manifest gets one, so only the newest are kept. */
   private inspections = new Map<string, Inspected>();
   /** Files saved so far per group of a post's files, until the last one is saved (see archive()). */
@@ -300,7 +400,9 @@ export class Engine {
 
   /** Apply settings. Raising the limit starts queued jobs right away. */
   configure(settings: Settings): void {
-    this.maxConcurrent = normalizeSettings(settings).maxConcurrent;
+    const normalized = normalizeSettings(settings);
+    this.maxConcurrent = normalized.maxConcurrent;
+    this.waitForRestart = normalized.waitForRestart;
     this.pump();
   }
 
@@ -1215,17 +1317,14 @@ export class Engine {
    * part, a file of its own, since one file has one joined init. Playlists
    * that fail to load or stop growing are looked for at the stream's current
    * address, as in recordLive, and so is a side whose playlist answers but
-   * whose segments are all refused. One side that stays silent for
-   * LiveTiming.staleMs while the other answers ends the recording, which
-   * saves what it has: the other side goes on being written meanwhile, so
-   * the file may end on up to that long of picture without sound, and never
-   * begins without it. Both sides silent get LiveTiming.silentMs, as a
-   * connection that dropped does. Ends on Stop and on EXT-X-ENDLIST too.
+   * whose segments are all refused. Hold both tracks during recovery and
+   * re-anchor them together when the stream returns.
    */
   private async recordLivePair(variant: Variant, first: Record<Side, MediaPlaylist>, output: LiveOutput, write: Write, job: Job, candidate: Candidate, signal: AbortSignal, stop: StopFlag) {
     const allow = this.hostRules(candidate);
     const url: Record<Side, string> = { video: variant.uri, audio: variant.audioUri! };
     const media: Record<Side, MediaPlaylist> = { ...first };
+    const recovery = new LiveRecovery(job, this.live, () => this.emit(), signal, stop);
     const begin = pairStart(media.video, media.audio, LIVE_LEAD_IN);
     /** The sequence number each side fetches next. */
     const next: Record<Side, number> = { video: begin.video.next, audio: begin.audio.next };
@@ -1246,19 +1345,21 @@ export class Engine {
     const held: Partial<Record<Side, number>> = {};
     /** Since when each side's playlist has failed to load, while it does. */
     const failing: Partial<Record<Side, number>> = {};
-    /** Since when a renamed init segment could not be read, while that lasts. */
-    let initFailing: number | undefined;
-    /**
-     * Since when every segment a side asked for has failed to load, while that lasts: its playlist still
-     * answers, but its segments are refused (an expired token, usually), and the file gets only the other side.
-     */
-    const dead: Partial<Record<Side, number>> = {};
+    /** The first segment each side couldn't get, and in how many passes. Retried before anything is skipped (see skipHole). */
+    const missed: Partial<Record<Side, { sequence: number; times: number }>> = {};
+    /** The playlist each side's last written segment came from (see pendingLive). */
+    const known: Partial<Record<Side, MediaPlaylist>> = {};
     let rig: PairRig | null = null;
     /**
      * The next pass that has both sides begins them together (PassHooks.trim): at the start, and after a
      * change of clock both sides share, where the two windows may begin at different moments again.
      */
     let align = true;
+    /**
+     * The two sides were cut together where their windows may begin at different moments (a hole, a stream found
+     * again), so `pos` says nothing about how they lie against each other until PassHooks.trim has lined them up.
+     */
+    let adrift = false;
     /** The init each side's segments list now, which a new part is set up with. */
     const maps: Record<Side, InitRef | null> = { video: null, audio: null };
     /** `pos` at the start of the current part, and the seconds of video in it. */
@@ -1266,7 +1367,6 @@ export class Engine {
     let partDuration = 0;
     /** Nothing is written into the current part yet, so where it starts can still move. */
     let empty = true;
-    let lastNews = Date.now();
     let relocatedAt = 0;
     let finalPass = false;
     /** Reloads since the video ended while the audio has not said so. */
@@ -1276,7 +1376,50 @@ export class Engine {
     job.duration = 0;
     const loadInit = async (map: InitRef) => {
       await allow(map.uri);
-      return fetchBytes(map.uri, { signal, byteRange: map.byteRange });
+      return recovery.init(map);
+    };
+    const loads = async (seg: HlsSegment) => {
+      try {
+        await allow(seg.uri);
+        await fetchBytes(seg.uri, { signal: recovery.requestSignal, byteRange: seg.byteRange, retries: 0 });
+        return true;
+      } catch (e) {
+        if (signal.aborted) throw e;
+        return false;
+      }
+    };
+    /**
+     * Carry on past segments of `s` the server lists but no longer has, at the
+     * first one after them that loads. Both sides skip the same stretch. When
+     * the newest ones are refused too, it is the address that went bad and not
+     * a hole, so nothing is skipped: another address may still have them all.
+     */
+    const skipHole = async (s: Side, pending: Record<Side, HlsSegment[]>) => {
+      const list = pending[s];
+      if (!(await Promise.all(list.slice(1).slice(-2).map(loads))).some(Boolean)) return;
+      // From the missed one on: when that loads by now there is no hole.
+      let to = -1;
+      for (let i = 0; i < list.length && to < 0; i += PARALLEL) {
+        const good = (await Promise.all(list.slice(i, i + PARALLEL).map(loads))).indexOf(true);
+        if (good >= 0) to = i + good;
+      }
+      if (to <= 0) return;
+      const drop = (side: Side, count: number) => {
+        if (!count) return;
+        last[side] = pending[side][count - 1]!;
+        pending[side] = pending[side].slice(count);
+        next[side] = pending[side][0]?.sequence ?? last[side]!.sequence + 1;
+      };
+      // The other side goes along by the playlists' count, short of the last segment, which the timestamps decide (PassHooks.trim).
+      const o: Side = s === 'video' ? 'audio' : 'video';
+      const until = pos[s] + list.slice(0, to).reduce((sum, seg) => sum + seg.duration, 0);
+      let at = pos[o];
+      const along = pending[o].findIndex((seg) => (at += seg.duration) > until - seg.duration);
+      drop(s, to);
+      drop(o, along < 0 ? Math.max(0, pending[o].length - 1) : along);
+      delete missed[s];
+      jump.video = jump.audio = true;
+      job.note = LIVE_GAP;
     };
     const setUp = async () => this.pairRig({ video: { container: pairContainer(media.video), map: maps.video }, audio: { container: pairContainer(media.audio), map: maps.audio } }, write, 0, candidate, signal);
     // The init went out before the length was known; give it the part's span.
@@ -1288,30 +1431,36 @@ export class Engine {
     };
 
     for (;;) {
+      if (signal.aborted) throw new DOMException('aborted', 'AbortError');
+      if (stop.requested && recovery.active) break;
       const target = (media.video.targetDuration || 2) * 1000;
       const holdMs = Math.max(this.live.holdMs, 3 * target);
       // What each side lists that is new.
       const pending = {} as Record<Side, HlsSegment[]>;
       for (const s of SIDES) {
-        const window = media[s].segments;
-        const newest = window.at(-1);
-        if (newest && next[s] - (newest.sequence + 1) > Math.max(3, window.length)) {
-          // The whole window is far behind what the side already has: the stream restarted its numbering, and its clock.
-          next[s] = window[0]!.sequence;
+        const listed = pendingLive(media[s], next[s], last[s], recovery.active, known[s]);
+        if (listed.length && listed[0]!.sequence < next[s]) {
           jump[s] = true;
           job.note = LIVE_RESTARTED;
         }
-        const listed = window.filter((seg) => seg.sequence >= next[s]);
         if (listed.length && listed[0]!.sequence > next[s] && last[s] && !jump[s]) {
-          // Segments left the window unfetched: a hole of about their number times a segment's length.
+          // The old window is gone. Close the hole on both tracks together.
           job.note = LIVE_GAP;
-          pos[s] += (listed[0]!.sequence - next[s]) * (listed.reduce((a, seg) => a + seg.duration, 0) / listed.length);
+          jump.video = jump.audio = true;
         }
         if (listed.length) next[s] = listed[0]!.sequence;
         pending[s] = listed;
       }
-      if (pending.video.length) lastNews = Date.now();
+      for (const s of SIDES) {
+        const hole = missed[s];
+        if (hole && hole.times >= 2 && pending[s].length > 1 && pending[s][0]!.sequence === hole.sequence) await skipHole(s, pending);
+      }
       const news = pending.video.length + pending.audio.length > 0;
+      let blocked = failing.video !== undefined || failing.audio !== undefined;
+      if (recovery.active || (jump.video && jump.audio)) {
+        if (!pending.video.length || !pending.audio.length) blocked = true;
+        else if (job.segmentsDone) jump.video = jump.audio = true;
+      }
 
       if (!rig && pending.video.length && pending.audio.length) {
         for (const s of SIDES) maps[s] = pending[s][0]!.map;
@@ -1320,27 +1469,18 @@ export class Engine {
       // A segment that lists another init than the part was set up with: the same bytes under a new name carry on,
       // other bytes start a new part there, and one that cannot be read is asked for again next time.
       const newInit: Partial<Record<Side, number>> = {};
-      let unreadable = false;
-      for (const s of rig ? SIDES : []) {
+      for (const s of rig && !blocked ? SIDES : []) {
         const used = rig!.used[s];
         if (!used) continue;
-        for (const [i, seg] of pending[s].entries()) {
+        for (const seg of pending[s]) {
           if (!seg.map) continue;
           const state = await initState(used, seg.map, loadInit);
           if (state === 'same') continue;
           if (state === 'changed') newInit[s] = seg.sequence;
           else {
-            unreadable = true;
-            pending[s] = pending[s].slice(0, i);
+            recovery.lost(s);
+            blocked = true;
           }
-          break;
-        }
-      }
-      if (!unreadable) initFailing = undefined;
-      else {
-        initFailing ??= Date.now();
-        if (finalPass || Date.now() - initFailing >= this.live.silentMs) {
-          why = LIVE_SILENT;
           break;
         }
       }
@@ -1369,8 +1509,9 @@ export class Engine {
             at += seg.duration;
             return segment;
           });
-          // A segment that expired or failed to load leaves a gap; decrypt and other errors end the job.
-          pass[s] = { segments: placed, fetch: pairFetch(list, rig!.prefix[s], (_, e) => !signal.aborted && (e instanceof HttpError || e instanceof TypeError)) };
+          // Retry network failures with the next playlist. Decrypt and other errors still end the job.
+          const fetch = pairFetch(list, rig!.prefix[s], (_, e) => !signal.aborted && (e instanceof HttpError || e instanceof TypeError));
+          pass[s] = { segments: placed, fetch: recovery.fetch(fetch) };
         }
         const dealt = (s: Side, index: number) => {
           const seg = lists[s][index]!;
@@ -1381,6 +1522,12 @@ export class Engine {
           return seg;
         };
         await mergePass(current, pass, signal, {
+          missing: (s, index) => {
+            const { sequence } = lists[s][index]!;
+            missed[s] = { sequence, times: missed[s]?.sequence === sequence ? missed[s]!.times + 1 : 1 };
+            recovery.lost(s);
+            blocked = true;
+          },
           before: async (s) => {
             // A part starts with a video segment, so the audio that plays with it goes into the same part.
             if (s !== 'video' || !output.current().inMemory || output.current().bytes < this.partBytes) return;
@@ -1394,7 +1541,11 @@ export class Engine {
           },
           ...(align
             ? {
-                trim: (s, index) => void dealt(s, index),
+                trim: (s, index) => {
+                  // Trimmed media precedes the new anchor and adds no time to the file.
+                  const seg = dealt(s, index);
+                  pos[s] -= seg.duration;
+                },
                 aligned: (starts) => {
                   // Both first segments are in hand: the count starts from where they really are against each other.
                   align = false;
@@ -1403,17 +1554,15 @@ export class Engine {
                 },
               }
             : {}),
-          after: (s, index, pushed) => {
+          after: (s, index) => {
             const seg = dealt(s, index);
             running[s] = true;
-            if (pushed) {
-              empty = false;
-              delete dead[s];
-            } else {
-              dead[s] ??= Date.now();
-              job.note = LIVE_GAP;
-            }
-            if (pushed && s === 'video') {
+            empty = false;
+            adrift = false;
+            delete missed[s];
+            known[s] = media[s];
+            recovery.received(s);
+            if (s === 'video') {
               job.segmentsDone++;
               job.duration = (job.duration ?? 0) + seg.duration;
               partDuration += seg.duration;
@@ -1424,7 +1573,7 @@ export class Engine {
       };
 
       // Write up to each side's next change, deal with the change, and go on, until nothing writable is left.
-      while (rig) {
+      while (rig && !blocked) {
         const edges = { video: edge('video'), audio: edge('audio') };
         // A new part splits both sides at one moment: where one side lists another init, the other side's
         // segments from that moment on wait for the new part too, whatever init they list.
@@ -1442,13 +1591,25 @@ export class Engine {
           if (i >= 0 && (!edges[o] || i < edges[o]!.at)) edges[o] = { at: i, part: true };
         }
         const lists = { video: pending.video.slice(0, edges.video?.at), audio: pending.audio.slice(0, edges.audio?.at) };
-        // The sound never runs ahead of the picture: audio that starts after the video written so far ends waits for
-        // more video. A packager may publish it seconds earlier, and a recording that stopped there, or whose
-        // video stalled, would end on sound without a picture.
+        // A frozen audio playlist can keep answering successfully. Hold
+        // pictures that have no sound yet, even before the stale timeout.
+        // But never one about to leave its window: the playlists' durations
+        // may be rounded, and waiting on them would lose it.
+        if (!adrift && !edges.audio && !edges.video && !media.audio.endList) {
+          const audioEnd = pos.audio + lists.audio.reduce((sum, seg) => sum + seg.duration, 0);
+          let videoAt = pos.video;
+          const oldest = media.video.segments[0]?.sequence ?? 0;
+          lists.video = lists.video.filter((seg) => {
+            const keep = videoAt < audioEnd - 0.05 || (lists.audio.length > 0 && seg.sequence - oldest < 2);
+            videoAt += seg.duration;
+            return keep;
+          });
+        }
+        // A packager may publish audio seconds early. Keep it with its picture.
         const videoEnd = pos.video + lists.video.reduce((sum, seg) => sum + seg.duration, 0);
         let audioAt = pos.audio;
         const oldest = media.audio.segments[0]?.sequence ?? 0;
-        const ahead = lists.audio.findIndex((seg) => {
+        const ahead = adrift ? -1 : lists.audio.findIndex((seg) => {
           // A quarter second past the video's end is no running ahead: a stream's last audio segment is often a frame
           // or two that starts there. And never a segment about to leave its window: waiting would lose it.
           const late = audioAt >= videoEnd + Math.max(0.25, seg.duration / 2) && seg.sequence - oldest >= 2;
@@ -1461,6 +1622,7 @@ export class Engine {
           edges.audio = null;
         }
         if (lists.video.length || lists.audio.length) await writePass(lists);
+        if (blocked) break;
         if (!edges.video && !edges.audio) break;
         const lone: Side | null = edges.video && edges.audio ? null : edges.video ? 'video' : 'audio';
         if (lone) {
@@ -1492,6 +1654,7 @@ export class Engine {
           pos.video = pos.audio = at;
           await rig.merger.cut(at - partStart);
           align = true;
+          adrift ||= jump.video || jump.audio;
         }
         for (const s of changing) {
           jump[s] = false;
@@ -1501,80 +1664,72 @@ export class Engine {
       }
 
       if (finalPass) break;
-      if (media.video.endList && (media.audio.endList || afterEnd++ >= 2)) break;
-      // As the HLS spec asks: wait one target duration after a change, half of one when nothing was new.
-      // While a playlist fails, a whole one between tries.
-      await stop.sleep(news || failing.video !== undefined || failing.audio !== undefined ? target : target / 2, signal);
+      const ended = media.video.endList && (media.audio.endList || afterEnd++ >= 2);
+      if (!media.video.endList) afterEnd = 0;
+      if (ended) {
+        if (!this.waitForRestart) break;
+        recovery.lost('video');
+      } else if (!recovery.active) {
+        for (const s of SIDES) recovery.checkStale(s, target);
+      }
+      if (recovery.expired) {
+        if (!ended) {
+          const audio = failing.audio !== undefined || missed.audio !== undefined;
+          const video = failing.video !== undefined || missed.video !== undefined;
+          why = audio === video ? LIVE_SILENT : audio ? LIVE_AUDIO_SILENT : LIVE_VIDEO_SILENT;
+        }
+        break;
+      }
+
+      await stop.sleep(recovery.waitMs(news || recovery.active ? target : target / 2), signal);
       if (signal.aborted) throw new DOMException('aborted', 'AbortError');
-      // After Stop, reload once more so the file runs up to the moment of the click.
+      if (stop.requested && recovery.active) break;
       finalPass = stop.requested;
       let refused = false;
       await Promise.all(
         SIDES.map(async (s) => {
           try {
-            const parsed = parseHls(await fetchText(url[s], signal), url[s]);
+            const parsed = parseHls(await fetchText(url[s], recovery.requestSignal), url[s]);
             if (parsed.kind !== 'media') throw new Error('The live playlist turned into a master playlist');
             media[s] = parsed;
             delete failing[s];
           } catch (e) {
             if (signal.aborted) throw e;
             failing[s] ??= Date.now();
+            recovery.lost(s, failing[s]);
             refused ||= e instanceof HttpError;
           }
         }),
       );
-      const since = Math.min(failing.video ?? Infinity, failing.audio ?? Infinity);
-      const down = Number.isFinite(since);
-      if (down && finalPass && failing.video !== undefined) {
-        why = LIVE_SILENT;
-        break;
-      }
-      // A side that has loaded none of its segments for a while is as lost as one whose playlist fails.
-      const deadSince = Math.min(dead.video ?? Infinity, dead.audio ?? Infinity);
-      const refusing = Date.now() - deadSince >= this.live.relocateMs;
-      // Look for the stream at its current address: at once when a playlist answers with an HTTP error (often an
-      // expired token), once one has failed otherwise for relocateMs, or once the video has answered without
-      // anything new for a while. Then again every relocateMs while that lasts.
+      if (stop.requested && recovery.active) break;
+      // A new session name alone is not progress. Leave the deadline in
+      // place until the corresponding media actually reaches the file.
       const now = Date.now();
-      const lost = down ? refused || now - since >= this.live.relocateMs : refusing || (now - lastNews >= Math.max(this.live.staleMs, 3 * target) && media.video.segments.every((seg) => seg.sequence < next.video));
-      if (lost && !finalPass && now - relocatedAt >= this.live.relocateMs) {
+      const down = failing.video !== undefined || failing.audio !== undefined;
+      const look = refused || ended || SIDES.some((s) => recovery.quietMs(s) >= this.live.relocateMs);
+      if (recovery.active && look && !finalPass && (recovery.expired || now - relocatedAt >= this.live.relocateMs)) {
         relocatedAt = now;
-        const found = await this.relocatePair(candidate, variant, url, allow, signal);
+        const found = await this.relocatePair(candidate, variant, url, allow, recovery.requestSignal);
         if (found) {
-          const quiet = (Date.now() - lastNews) / 1000;
-          const resume = { video: resumeAt(found.video.media, next.video, last.video, quiet), audio: resumeAt(found.audio.media, next.audio, last.audio, quiet) };
-          // Playlists that still answer are left only for ones sure to hold something newer (see recordLive).
-          if (down || refusing || (resume.video.sure && found.video.media.segments.some((seg) => seg.sequence >= resume.video.next))) {
+          const resume = {
+            video: resumeAt(found.video.media, next.video, last.video, recovery.quietMs('video') / 1000),
+            audio: resumeAt(found.audio.media, next.audio, last.audio, recovery.quietMs('audio') / 1000),
+          };
+          if (SIDES.every((s) => canResume(found[s].media, resume[s], next[s], down || ended, known[s]))) {
             for (const s of SIDES) {
               url[s] = found[s].url;
               media[s] = found[s].media;
               next[s] = resume[s].next;
               delete failing[s];
             }
-            // The two sides carry on together: a cut for one is a cut for both.
-            if (resume.video.cut || resume.audio.cut) jump.video = jump.audio = true;
-            lastNews = Date.now();
             job.note = LIVE_MOVED;
             this.emit();
-            continue;
           }
         }
       }
-      // Both sides silent is a connection that dropped, which gets silentMs to come back. One side silent while the
-      // other answers is that side gone, and every second of it is a picture without sound, or sound without a
-      // picture: staleMs of that, and the recording ends with what it has.
-      const gone = (s: Side) => (failing[s] !== undefined && Date.now() - failing[s]! >= this.live.staleMs) || (dead[s] !== undefined && Date.now() - dead[s]! >= this.live.staleMs);
-      if (failing.video !== undefined && failing.audio !== undefined) {
-        if (Date.now() - since >= this.live.silentMs) {
-          why = LIVE_SILENT;
-          break;
-        }
-      } else if (gone('audio') || gone('video')) {
-        why = gone('audio') ? LIVE_AUDIO_SILENT : LIVE_VIDEO_SILENT;
-        break;
-      }
     }
 
+    delete job.retryUntil;
     if (!job.segmentsDone) throw new Error(nothingRecorded(why));
     if (why) job.note = liveEnded(why);
     job.state = 'muxing';
@@ -1619,7 +1774,7 @@ export class Engine {
         if (!video?.segments.length || !audio?.segments.length) continue;
         return { video: { url: videoUrl, media: video }, audio: { url: audioUrl, media: audio } };
       } catch (e) {
-        if (signal.aborted) throw e;
+        if (signal.aborted) return null;
       }
     }
     return null;
@@ -1630,8 +1785,8 @@ export class Engine {
    * LIVE_LEAD_IN seconds back), then reload the playlist every target duration
    * and append each new segment by media sequence number. A playlist that
    * fails to load, or stops growing, is looked for at its current address
-   * (relocate) and followed there. Ends on Stop, on EXT-X-ENDLIST, or when the
-   * playlist has not answered for LiveTiming.silentMs, and saves what it has.
+   * (relocate) and followed there. Keep the sink open through an outage,
+   * including a temporary EXT-X-ENDLIST when waitForRestart is enabled.
    */
   private async recordLive(
     variant: Variant,
@@ -1646,6 +1801,7 @@ export class Engine {
     const initFor = initLoader(signal);
     const allow = this.hostRules(candidate);
     const gap = LIVE_GAP;
+    const recovery = new LiveRecovery(job, this.live, () => this.emit(), signal, stop);
 
     let url = variant.uri;
     let media = first;
@@ -1654,9 +1810,8 @@ export class Engine {
     let next = liveAtStart[liveStartIndex({ ...media, segments: liveAtStart }, LIVE_LEAD_IN)]?.sequence ?? (media.segments.at(-1)?.sequence ?? media.mediaSequence - 1) + 1;
     let sink: Sink | null = null;
     /**
-     * Where the current part's content ends in the file by the playlist's count, in seconds: the segments
-     * written plus the holes left by any that could not be fetched (a sink places a segment by the stream's
-     * clock, so a missing one leaves its seconds empty). The MPEG-TS sink measures its own end instead
+     * Where the current part's content ends in seconds, counting only written
+     * segments. The MPEG-TS sink measures its own end instead
      * (Sink.end), exact where EXTINF is nominal (Twitch's 2.000 s segments run 2.002 s); this count stands
      * for fMP4. The header gets the end, and a cut carries on from it.
      */
@@ -1670,12 +1825,13 @@ export class Engine {
     let cut = false;
     /** When the playlist began failing to load, while it does. */
     let failingSince: number | null = null;
-    /** When the playlist last listed something new; one that stops growing may have been left behind by the page. */
-    let lastNews = Date.now();
+    let ended = false;
     /** When the recording last looked for the stream's current address. */
     let relocatedAt = 0;
     /** The last segment the recording has dealt with (written, skipped or missed), to carry on after it at a new address. */
     let last: HlsSegment | undefined;
+    /** The playlist the last written segment came from (see pendingLive). */
+    let known: MediaPlaylist | undefined;
     let finalPass = false;
     /** Why the recording ended early, if it did. */
     let why: string | undefined;
@@ -1689,19 +1845,18 @@ export class Engine {
     };
 
     for (;;) {
-      const newest = media.segments.at(-1);
-      if (newest && next - (newest.sequence + 1) > Math.max(3, media.segments.length)) {
-        // The whole window is far behind what we already have: the stream restarted its numbering, and its clock.
-        next = media.segments[0]!.sequence;
+      if (signal.aborted) throw new DOMException('aborted', 'AbortError');
+      if (stop.requested && recovery.active) break;
+      const listed = failingSince === null ? pendingLive(media, next, last, recovery.active, known) : [];
+      if (listed.length && listed[0]!.sequence < next) {
         cut = true;
-        job.note = 'The stream restarted during the recording.';
+        job.note = LIVE_RESTARTED;
       }
-      const listed = media.segments.filter((s) => s.sequence >= next);
-      // Segments that left the window unfetched are a hole of about their number times a segment's length,
-      // unless a cut is pending, which closes it. After an ad they were likely more of the ad.
+      // Rebase the first returning fragment so playback skips the outage.
+      if (recovery.active && listed.length) cut = true;
       if (listed.length && listed[0]!.sequence > next && job.segmentsDone > 0 && !afterAd) {
         job.note = gap;
-        if (!cut) partEnd += (listed[0]!.sequence - next) * (listed.reduce((a, s) => a + s.duration, 0) / listed.length);
+        cut = true;
       }
       // Stitched ads are left out. The segment after one, like any after an EXT-X-DISCONTINUITY, is on
       // another clock than the last one written, and the sink carries the file on from where it is.
@@ -1734,8 +1889,9 @@ export class Engine {
           const seg = fresh[i]!;
           // An init that no longer loads: an EXT-X-MAP stays in force past the fMP4 ad it came with, so the
           // TS segments after one list the ad's init, and its signed URL may have expired with the ad.
+          const request = recovery.requestSignal;
           const initOrNull = async () => {
-            const loading = initFor(seg);
+            const loading = initFor(seg, request);
             if (!loading) return null;
             try {
               return await loading;
@@ -1745,14 +1901,14 @@ export class Engine {
             }
           };
           try {
-            const [raw, init] = await Promise.all([fetchBytes(seg.uri, { signal, byteRange: seg.byteRange }), initOrNull()]);
-            const data = await decryptSegment(raw, seg.key, seg.sequence, signal);
+            const [raw, init] = await Promise.all([fetchBytes(seg.uri, { signal: request, byteRange: seg.byteRange }), initOrNull()]);
+            const data = await decryptSegment(raw, seg.key, seg.sequence, request);
             // An MPEG-TS segment carries its own program tables, so it goes on without the init; fMP4 cannot.
             if (seg.map && !init && sniffContainer(data) !== 'ts') return null;
             return { data, init };
           } catch (e) {
             // A segment that expired or failed to load leaves a gap; decrypt and other errors end the job.
-            if (signal.aborted || !(e instanceof HttpError || e instanceof TypeError)) throw e;
+            if (signal.aborted || (!request.aborted && !(e instanceof HttpError || e instanceof TypeError))) throw e;
             return null;
           }
         },
@@ -1760,20 +1916,26 @@ export class Engine {
       );
       for (const seg of fresh) {
         const got = await pool.next();
-        next = seg.sequence + 1;
         if (cuts.has(seg.sequence)) cut = true;
         if (!got) {
-          job.note = gap;
-          // The hole it leaves, unless a cut is pending, which closes it.
-          if (!cut) partEnd += seg.duration;
+          // Keep a failed tail in the window for the next pass. A later
+          // successful segment supersedes it and closes the hole.
+          recovery.lost('video');
+          cut = true;
           continue;
         }
+        if (seg.sequence > next && job.segmentsDone && !afterAd && recovery.active) job.note = gap;
         if (sink && cut) await sink.discontinuity(sink.end ?? partEnd);
         cut = false;
         sink ??= sinkFor(media.container, got.data, write, 0);
         await sink.push(got.data, got.init);
         job.segmentsDone++;
         job.duration += seg.duration;
+        next = seg.sequence + 1;
+        last = seg;
+        known = media;
+        ended = false;
+        recovery.received('video');
         partEnd += seg.duration;
         if (output.current().inMemory && output.current().bytes >= this.partBytes) {
           await finishPart();
@@ -1785,23 +1947,33 @@ export class Engine {
         this.emitThrottled();
       }
       // Past any ads at the end of the window too, so they are not counted again next pass.
-      if (listed.length) {
-        next = listed.at(-1)!.sequence + 1;
-        last = listed.at(-1);
-        lastNews = Date.now();
+      if (listed.length && afterAd) {
+        last = listed.at(-1)!;
+        next = last.sequence + 1;
+        recovery.received('video');
       }
 
-      if (media.endList || finalPass) break;
+      if (finalPass) break;
       const target = (media.targetDuration || 2) * 1000;
+      if (media.endList) {
+        if (!this.waitForRestart) break;
+        ended = true;
+        recovery.lost('video');
+      } else recovery.checkStale('video', target);
+      if (recovery.expired) {
+        if (!ended) why = LIVE_SILENT;
+        break;
+      }
       // As the HLS spec asks: wait one target duration after a change (ads count), half of one when nothing was new.
       // While the playlist fails, a whole one between tries.
-      await stop.sleep(listed.length || failingSince !== null ? target : target / 2, signal);
+      await stop.sleep(recovery.waitMs(listed.length || recovery.active ? target : target / 2), signal);
       if (signal.aborted) throw new DOMException('aborted', 'AbortError');
+      if (stop.requested && recovery.active) break;
       // After Stop, reload once more so the file runs up to the moment of the click.
       finalPass = stop.requested;
       let failed: unknown = null;
       try {
-        const parsed = parseHls(await fetchText(url, signal), url);
+        const parsed = parseHls(await fetchText(url, recovery.requestSignal), url);
         if (parsed.kind !== 'media') throw new Error('The live playlist turned into a master playlist');
         media = parsed;
         failingSince = null;
@@ -1809,11 +1981,9 @@ export class Engine {
         if (signal.aborted) throw e;
         failed = e;
         failingSince ??= Date.now();
+        recovery.lost('video', failingSince);
       }
-      if (failed && finalPass) {
-        why = LIVE_SILENT;
-        break;
-      }
+      if (stop.requested && recovery.active) break;
       // Look for the stream at its current address: at once when the playlist answers with an HTTP error (often an
       // expired token), once it has failed otherwise for relocateMs, or once it has answered without anything new
       // for a while. Then again every relocateMs while that lasts.
@@ -1821,19 +1991,18 @@ export class Engine {
       const lost =
         failingSince !== null
           ? failed instanceof HttpError || now - failingSince >= this.live.relocateMs
-          : now - lastNews >= Math.max(this.live.staleMs, 3 * target) && media.segments.every((s) => s.sequence < next);
-      if (lost && !finalPass && now - relocatedAt >= this.live.relocateMs) {
+          : recovery.active && (media.endList || recovery.quietMs('video') >= this.live.relocateMs);
+      if (lost && !finalPass && (recovery.expired || now - relocatedAt >= this.live.relocateMs)) {
         relocatedAt = now;
-        const found = await this.relocate(candidate, variant, url, allow, signal);
+        const found = await this.relocate(candidate, variant, url, allow, recovery.requestSignal);
         // Nothing new came for this long: about as far back as the new window may hold footage not yet recorded.
-        const resume = found && resumeAt(found.media, next, last, (Date.now() - lastNews) / 1000);
+        const resume = found && resumeAt(found.media, next, last, recovery.quietMs('video') / 1000);
         // A playlist that still answers is left only for one sure to hold something newer: a stream that merely
         // paused would otherwise be recorded again from a guess, up to LIVE_LEAD_IN, at every relocation.
-        if (found && resume && (failingSince !== null || (resume.sure && found.media.segments.some((s) => s.sequence >= resume.next)))) {
+        if (found && resume && canResume(found.media, resume, next, failingSince !== null || ended, known)) {
           url = found.url;
           media = found.media;
           failingSince = null;
-          lastNews = Date.now();
           next = resume.next;
           cut ||= resume.cut;
           job.note = LIVE_MOVED;
@@ -1841,13 +2010,10 @@ export class Engine {
           continue;
         }
       }
-      if (failingSince !== null && Date.now() - failingSince >= this.live.silentMs) {
-        why = LIVE_SILENT;
-        break;
-      }
     }
 
     if (!sink && !job.segmentsDone) throw new Error(nothingRecorded(why));
+    delete job.retryUntil;
     if (why) job.note = liveEnded(why);
     job.state = 'muxing';
     this.emit();
@@ -1871,7 +2037,7 @@ export class Engine {
   ): Promise<{ url: string; media: MediaPlaylist } | null> {
     const fromPage = await this.platform.freshUrl?.(candidate).catch(() => undefined);
     for (const source of new Set([fromPage, candidate.url])) {
-      if (!source) continue;
+      if (!source || source === current) continue;
       try {
         await allow(source);
         let url = source;
@@ -1886,7 +2052,7 @@ export class Engine {
         if (parsed.kind !== 'media' || url === current || !parsed.segments.length) continue;
         return { url, media: parsed };
       } catch (e) {
-        if (signal.aborted) throw e;
+        if (signal.aborted) return null;
       }
     }
     return null;
@@ -1900,27 +2066,22 @@ export class Engine {
    * The first pass starts LIVE_LEAD_IN seconds back from the live edge. A
    * segment that fails at the edge is asked for again next pass (LiveCursor).
    * Passes run every minimumUpdatePeriod (see liveReloadMs). Ends on Stop,
-   * after one more pass; when the MPD turns static, after fetching the rest;
-   * when the Period or a followed representation goes away; when an init
-   * segment's bytes change (see initState); when segment times go back (an
-   * encoder restart); when the MPD has not answered for LiveTiming.silentMs,
-   * meanwhile followed to the address the page fetched it from last, if that
-   * changed (Platform.freshUrl); or when one side has
-   * loaded none of the segments it asked for long enough (see
-   * LiveCursor.endPass; an expired token answers 401 or 403 on every segment
-   * while the MPD still loads). Saves what it has in every case.
+   * after one more pass, or after a full recovery window without progress.
+   * A restarted encoder carries on behind a cut (rejoin).
+   * A different Period or init still ends the file immediately.
    */
   private async recordLiveDash(url: string, plan: DashLivePlan, output: LiveOutput, write: Write, job: Job, candidate: Candidate, signal: AbortSignal, stop: StopFlag) {
     const allow = this.hostRules(candidate);
     const follow: Partial<Record<Side, { id: string; type: 'video' | 'audio' }>> = { video: { id: plan.mainId, type: plan.mainType } };
     if (plan.audioId !== undefined) follow.audio = { id: plan.audioId, type: 'audio' };
     const sides = SIDES.filter((s) => follow[s]);
+    const recovery = new LiveRecovery(job, this.live, () => this.emit(), signal, stop);
     const cursors: Record<Side, LiveCursor> = { video: new LiveCursor(), audio: new LiveCursor() };
     /** The init segment each side was recorded with; the joined init cannot change partway. */
     const usedInits: Partial<Record<Side, UsedInit>> = {};
     const loadInit = async (map: InitRef) => {
       await allow(map.uri);
-      return fetchBytes(map.uri, { signal, byteRange: map.byteRange });
+      return recovery.init(map);
     };
     let merger: Merger | null = null;
     /** The MPD of the first pass, which later reloads must still match (see periodChange). */
@@ -1929,8 +2090,6 @@ export class Engine {
     let startSec: number | undefined;
     /** Seconds in the current part; the whole recording unless it is saved in parts. */
     let partDuration = 0;
-    /** When passes began failing (an MPD that does not load, an init that cannot be read), while they do. */
-    let failingSince: number | null = null;
     /** When the recording last asked for the MPD's current address, and whether it moved there and has yet to load it. */
     let relocatedAt = 0;
     let moved = false;
@@ -1946,30 +2105,38 @@ export class Engine {
       const init = merger.firstInit;
       if (init && partDuration) await output.current().overwriteStart(patchDurations(init, partDuration));
     };
+    /**
+     * Where the current part ends, in seconds of the file: the end of the side that reaches further, holes
+     * included, which is where a cut carries on. `origin` is the Period time that lands on 0 in the file,
+     * unknown until the first segment after a cut or of a part is written, which lands on `cutAt`.
+     */
+    let fileEnd = 0;
+    let cutAt = 0;
+    let origin: number | undefined;
+    const cut = async () => {
+      await merger?.cut(fileEnd);
+      cutAt = fileEnd;
+      origin = undefined;
+    };
+    /** The encoder started over: its numbers, times and even init URLs may repeat, so both inits are read again and the new run goes behind a cut. */
+    const rejoin = async () => {
+      for (const s of sides) {
+        cursors[s] = new LiveCursor();
+        if (usedInits[s]) usedInits[s]!.key = '';
+      }
+      startSec = undefined;
+      await cut();
+      job.note = LIVE_RESTARTED;
+    };
 
     for (;;) {
+      if (stop.requested && recovery.active) break;
       let manifest: DashManifest | null = null;
       try {
-        manifest = parseMpd(await fetchText(url, signal), url, Date.now() + plan.clockOffset * 1000);
+        manifest = parseMpd(await fetchText(url, recovery.requestSignal), url, Date.now() + plan.clockOffset * 1000);
       } catch (e) {
         if (signal.aborted) throw e;
-        failingSince ??= Date.now();
-        if (finalPass || Date.now() - failingSince >= this.live.silentMs) {
-          why = LIVE_SILENT;
-          break;
-        }
-        // An HTTP error is often an expired token, and the page may have fetched the MPD since at a new address
-        // (Platform.freshUrl). Asked at once for one, after relocateMs for other failures, then every relocateMs.
-        const now = Date.now();
-        if ((e instanceof HttpError || now - failingSince >= this.live.relocateMs) && now - relocatedAt >= this.live.relocateMs) {
-          relocatedAt = now;
-          const fresh = await this.platform.freshUrl?.(candidate).catch(() => undefined);
-          if (fresh && fresh !== url) {
-            await allow(fresh);
-            url = fresh;
-            moved = true;
-          }
-        }
+        for (const s of sides) recovery.lost(s);
       }
 
       if (manifest && moved) {
@@ -1979,11 +2146,22 @@ export class Engine {
       if (manifest) {
         const reps: Partial<Record<Side, DashRepresentation>> = {};
         for (const s of sides) reps[s] = findRep(manifest, follow[s]!.id, follow[s]!.type);
-        why = (started && periodChange(started, manifest)) || (sides.some((s) => !reps[s]) ? LIVE_LEFT : undefined);
+        const change = started && periodChange(started, manifest);
+        // A broadcaster that comes back on a later clock carries on in the same file. Without an outage to show
+        // for it, only when that clock starts after everything recorded: a start time that merely shifts is not a restart.
+        const before = started?.live?.availabilityStartTime;
+        const now = manifest.live?.availabilityStartTime;
+        const recorded = Math.max(...sides.map((s) => cursors[s].last?.end ?? 0));
+        const restarted = change === LIVE_RESTART && before !== undefined && now !== undefined && now > before && (recovery.active || now >= before + recorded);
+        why = (!restarted && change) || (sides.some((s) => !reps[s]) ? LIVE_LEFT : undefined);
         if (why) break;
+        if (restarted) {
+          started = manifest;
+          await rejoin();
+        }
         started ??= manifest;
         reloadMs = liveReloadMs(manifest.live);
-        // A static MPD lists every segment there will be: this pass fetches the rest and the recording ends.
+        // Fetch the remaining segments before waiting for a possible restart.
         const ended = manifest.type === 'static';
         const nowSec = Date.now() / 1000 + plan.clockOffset;
         const windows: Partial<Record<Side, HlsSegment[]>> = {};
@@ -2005,14 +2183,7 @@ export class Engine {
           unreadable ||= state === 'unreadable';
         }
         if (why) break;
-        if (!unreadable) failingSince = null;
-        else {
-          failingSince ??= Date.now();
-          if (finalPass || Date.now() - failingSince >= this.live.silentMs) {
-            why = LIVE_SILENT;
-            break;
-          }
-        }
+        if (unreadable) for (const s of sides) recovery.lost(s);
         if (!merger && sides.every((s) => maps[s])) {
           for (const s of sides) await allow(maps[s]!.uri);
           const inits = await Promise.all(sides.map((s) => fetchBytes(maps[s]!.uri, { signal, byteRange: maps[s]!.byteRange })));
@@ -2033,10 +2204,13 @@ export class Engine {
           const picked: Partial<Record<Side, ReturnType<LiveCursor['fresh']>>> = {};
           for (const s of sides) picked[s] = cursors[s].fresh(windows[s]!, startSec);
           // Segment times went back inside the same Period: the encoder restarted without a new Period or
-          // availabilityStartTime. Timeline.rebase shifts each track by one amount, fixed at its first fragment,
-          // and clamps what lands before 0, so fragments on the new clock would pile up at 0 behind the ones
-          // written. The file ends where the old clock did.
+          // availabilityStartTime. When both sides did, the new run goes behind a cut. One side alone would
+          // land on top of what is written, so the file ends where the old clock did.
           if (sides.some((s) => picked[s]!.restarted)) {
+            if (sides.every((s) => picked[s]!.restarted)) {
+              await rejoin();
+              continue;
+            }
             why = LIVE_TIMES_BACK;
             break;
           }
@@ -2045,9 +2219,12 @@ export class Engine {
             if (gap && job.segmentsDone > 0) job.note = LIVE_GAP;
             fresh[s] = segments;
             for (const seg of segments) await allow(seg.uri);
-            pass[s] = { segments, fetch: liveFetch(segments) };
+            pass[s] = { segments, fetch: recovery.fetch(liveFetch(segments)) };
           }
           const current = merger;
+          // A sliding window may have lost minutes of footage. Don't extend the last sample across the hole in the
+          // saved MP4. A hole in one side alone stays: closing it would lay what follows on top of the other side.
+          if (job.segmentsDone && sides.every((s) => picked[s]!.gap)) await cut();
           await mergePass(current, pass, signal, {
             before: async (s) => {
               // A part starts with a video segment, so the audio that plays with it goes into the same part.
@@ -2055,13 +2232,17 @@ export class Engine {
               await finishPart();
               await output.nextPart();
               current.restart();
-              partDuration = 0;
+              partDuration = fileEnd = cutAt = 0;
+              origin = undefined;
               job.note = PART_NOTE;
             },
             after: (s, index, pushed) => {
               const seg = fresh[s]![index]!;
               if (!pushed) return cursors[s].failed();
               if (cursors[s].loaded(seg)) job.note = LIVE_GAP;
+              recovery.received(s);
+              origin ??= seg.start - cutAt;
+              fileEnd = Math.max(fileEnd, seg.start + seg.duration - origin);
               if (s === 'video') {
                 job.segmentsDone++;
                 job.duration = (job.duration ?? 0) + seg.duration;
@@ -2070,22 +2251,38 @@ export class Engine {
               this.emitThrottled();
             },
           });
-          // Every side closes its pass so each count stays right; a side that keeps failing ends the recording.
-          if (sides.map((s) => cursors[s].endPass()).some(Boolean)) {
-            why = LIVE_SILENT;
-            break;
+          for (const s of sides) {
+            recovery.checkStale(s, Math.max(reloadMs, (windows[s]!.at(-1)?.duration ?? 0) * 1000));
+            if (cursors[s].endPass()) recovery.lost(s);
           }
         }
-        if (ended && !unreadable) break;
+        if (ended && !unreadable) {
+          if (!this.waitForRestart) break;
+          recovery.lost('video');
+        }
       }
 
-      if (finalPass) break;
-      await stop.sleep(reloadMs, signal);
+      if (finalPass || (stop.requested && recovery.active)) break;
+      if (recovery.expired) {
+        if (manifest?.type !== 'static') why = LIVE_SILENT;
+        break;
+      }
+      if (recovery.active && Date.now() - relocatedAt >= this.live.relocateMs) {
+        relocatedAt = Date.now();
+        const fresh = await this.platform.freshUrl?.(candidate).catch(() => undefined);
+        if (fresh && fresh !== url) {
+          await allow(fresh);
+          url = fresh;
+          moved = true;
+        }
+      }
+      await stop.sleep(recovery.waitMs(reloadMs), signal);
       if (signal.aborted) throw new DOMException('aborted', 'AbortError');
       // After Stop, reload once more so the file runs up to the moment of the click.
       finalPass = stop.requested;
     }
 
+    delete job.retryUntil;
     // A Period change or a track that left before the first segment is the reason, not an empty recording.
     if (!job.segmentsDone) throw new Error(nothingRecorded(why));
     if (why) job.note = liveEnded(why);
@@ -2529,13 +2726,49 @@ export function resumeAt(media: MediaPlaylist, next: number, last: HlsSegment | 
   if (!head || !tail) return { next, cut: false, sure: false };
   if (last?.date !== undefined && tail.date !== undefined) {
     const end = last.date + last.duration * 1000;
-    const from = media.segments.find((s) => s.date !== undefined && s.date >= end - 500)?.sequence ?? tail.sequence + 1;
+    // A short final audio segment can itself be less than half a second.
+    const tolerance = Math.min(500, last.duration * 500);
+    const from = media.segments.find((s) => s.date !== undefined && s.date >= end - tolerance)?.sequence ?? tail.sequence + 1;
     return { next: from, cut: from !== next, sure: true };
   }
   if (next >= head.sequence && next <= tail.sequence + 1) return { next, cut: false, sure: true };
   const kept = media.segments.filter((s) => !stitchedAd(media, s));
   const from = kept[liveStartIndex({ ...media, segments: kept }, Math.min(LIVE_LEAD_IN, Math.max(0, gapSec)))]?.sequence ?? tail.sequence;
   return { next: from, cut: true, sure: false };
+}
+
+/**
+ * Unrecorded segments at the current address. After a disconnect, even
+ * the same URL can restart its sequence numbers. Prefer the broadcast
+ * clock when it shows something newer, then the numbering. `known` is the
+ * playlist the last written segment came from: a window that ends before
+ * `next` is a restart only when it shares nothing with that one, since a CDN
+ * edge that lags lists the same segments under the same numbers.
+ */
+function pendingLive(media: MediaPlaylist, next: number, last: HlsSegment | undefined, recovering: boolean, known: MediaPlaylist | undefined): HlsSegment[] {
+  const tail = media.segments.at(-1);
+  if (!tail) return [];
+  if (recovering && last?.date !== undefined && tail.date !== undefined) {
+    const from = resumeAt(media, next, last, 0).next;
+    if (from <= tail.sequence) return media.segments.filter((seg) => seg.sequence >= from);
+  }
+  const behind = next - (tail.sequence + 1);
+  if (behind > Math.max(3, media.segments.length) || (recovering && !media.endList && behind > 0 && !sharesSegments(media, known))) return media.segments;
+  return media.segments.filter((seg) => seg.sequence >= next);
+}
+
+/** Whether two playlists list a segment of the same name under the same number. */
+function sharesSegments(a: MediaPlaylist, b: MediaPlaylist | undefined): boolean {
+  const name = (seg: HlsSegment) => `${seg.sequence} ${seg.uri.split(/[?#]/)[0]}`;
+  const names = new Set(b?.segments.map(name));
+  return a.segments.some((seg) => names.has(name(seg)));
+}
+
+/** A fresh session must offer new footage, not another copy of the same ended window or one that lags behind it. */
+function canResume(media: MediaPlaylist, resume: ReturnType<typeof resumeAt>, next: number, offline: boolean, known: MediaPlaylist | undefined): boolean {
+  const tail = media.segments.at(-1);
+  if (!tail || tail.sequence < resume.next) return false;
+  return resume.sure || tail.sequence >= next || (offline && !media.endList && !sharesSegments(media, known));
 }
 
 /**
@@ -2594,9 +2827,9 @@ export function pairStart(video: MediaPlaylist, audio: MediaPlaylist, leadInSec:
 }
 
 /** Fetches each distinct EXT-X-MAP init segment once per job. One that failed is fetched again for the next segment that lists it. */
-function initLoader(signal: AbortSignal): (seg: HlsSegment) => Promise<Uint8Array> | null {
+function initLoader(defaultSignal: AbortSignal) {
   const cache = new Map<string, Promise<Uint8Array>>();
-  return (seg) => {
+  return (seg: HlsSegment, signal = defaultSignal) => {
     if (!seg.map) return null;
     const key = mapKey(seg.map);
     let p = cache.get(key);

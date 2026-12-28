@@ -243,7 +243,7 @@ function infoFor(c: Candidate): MediaInfo {
   const qualities = variants.filter((v) => v.resolution).length;
   return { ...(best ? { height: best } : {}), ...(duration ? { duration } : {}), ...(bitrate ? { bitrate } : {}), ...(qualities > 1 ? { qualities } : {}) };
 }
-const LIVE_NOTE = 'Starts about 30 seconds back. Ends when you press "Stop\u00a0and\u00a0save", or when the stream ends.';
+const LIVE_NOTE = 'Starts about 30 seconds back. If the stream drops, Magpie tries to reconnect for up to 5 minutes. Stop saves what you have.';
 const fmtBytes = (n: number) => (n < 1024 ** 3 ? `${(n / MB).toFixed(1)} MB` : `${(n / 1024 ** 3).toFixed(2)} GB`);
 
 function variantsFor(c: Candidate): Variant[] {
