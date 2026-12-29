@@ -95,6 +95,8 @@ export interface Candidate {
   group?: AssetGroup;
   /** Where to save, relative to the downloads folder, with extension. Replaces the name built from the title. */
   saveAs?: string;
+  /** Folder below the downloads folder for a file named after its title: a stream on a Reddit post's page goes where the post does. */
+  folder?: string;
   /** A playlist seen without its master that carries one track only (see Inspection.tracks): the card says so before anyone records half a stream. */
   tracks?: 'video' | 'audio';
 }

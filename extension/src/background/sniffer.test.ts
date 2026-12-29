@@ -1,8 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import type { RedditPost } from '../core/reddit';
 import type { Inspection } from '../core/types';
 
 /** The listener the sniffer registers on webRequest.onHeadersReceived, captured by the fake below. */
-const hooks = vi.hoisted(() => ({ onHeaders: null as ((details: unknown) => void) | null }));
+const hooks = vi.hoisted(() => ({ onHeaders: null as ((details: unknown) => void) | null, pageUrl: 'https://site.example/watch' }));
 
 // Only what Sniffer touches. No storage.session, so nothing is persisted or restored.
 vi.mock('wxt/browser', () => ({
@@ -11,7 +12,7 @@ vi.mock('wxt/browser', () => ({
     tabs: {
       onRemoved: { addListener: () => {} },
       onUpdated: { addListener: () => {} },
-      get: async (tabId: number) => ({ id: tabId, url: 'https://site.example/watch', title: 'Watch', incognito: false }),
+      get: async (tabId: number) => ({ id: tabId, url: hooks.pageUrl, title: 'Watch', incognito: false }),
     },
     runtime: { getURL: (path: string) => `chrome-extension://magpie/${path}`, sendMessage: async () => undefined },
     storage: {},
@@ -21,6 +22,7 @@ vi.mock('wxt/browser', () => ({
 
 const { Sniffer } = await import('./sniffer');
 const { matchesFoldRule } = await import('../core/detect');
+const { postCandidate } = await import('./reddit');
 
 const TAB = 7;
 const MPD = 'https://cdn.example/show/manifest.mpd';
@@ -193,5 +195,76 @@ describe('Sniffer.freshUrl', () => {
     await respond('https://cdn.example/hls/master.m3u8?cam=2', 'application/vnd.apple.mpegurl');
     await respond('https://cdn.example/other/master.m3u8', 'application/vnd.apple.mpegurl');
     expect(await sniffer.freshUrl(job)).toBeUndefined();
+  });
+});
+
+describe('Sniffer: what the players of Reddit posts load', () => {
+  let sniffer: InstanceType<typeof Sniffer>;
+  const HLS = 'application/vnd.apple.mpegurl';
+  const FEED = 'https://www.reddit.com/r/cats/';
+  const base: RedditPost = { id: '1xh2oqn', permalink: 'https://www.reddit.com/r/cats/comments/1xh2oqn/thaw/', title: 'Thaw', subreddit: 'cats', author: 'chill', created: '2026-10-27T19:46:56Z', type: 'video', assets: [], player: '', preview: '', summary: '' };
+  const video: RedditPost = {
+    ...base,
+    player: 'https://v.redd.it/m97uvy6cd2yh1/HLSPlaylist.m3u8?f=hd%2CsubsAll&v=1&a=1795827639%2CM2I0',
+    assets: [{ url: 'https://packaged-media.redd.it/m97uvy6cd2yh1/pb/m2-res_1080p.mp4?m=DASHPlaylist.mpd&e=1793224800', kind: 'file', mime: 'video/mp4', label: '' }],
+  };
+  const gif: RedditPost = {
+    ...base,
+    id: '1xh5aqh',
+    permalink: 'https://www.reddit.com/r/cats/comments/1xh5aqh/monkey/',
+    type: 'gif',
+    player: 'https://preview.redd.it/7ovuvqmuu2yh1.gif?width=960&format=mp4&s=6783',
+    assets: [{ url: 'https://i.redd.it/7ovuvqmuu2yh1.gif', kind: 'file', mime: 'image/gif', label: '' }],
+  };
+  const read = (...posts: RedditPost[]) => sniffer.setPosts(TAB, posts.map((p, i) => postCandidate(p, { id: TAB, url: hooks.pageUrl }, 1000 - i)));
+  const shownUrls = async () => (await sniffer.forTab(TAB)).map((c) => c.url).sort();
+
+  beforeEach(() => {
+    hooks.pageUrl = FEED;
+    sniffer = new Sniffer();
+    sniffer.listen();
+  });
+
+  it('folds a video under its post, whichever of its playlists and files the player asks for', async () => {
+    await respond(video.player, HLS);
+    await read(video, gif);
+    await respond('https://v.redd.it/m97uvy6cd2yh1/HLSPlaylist.m3u8?f=sd&v=1&a=1795999999%2CZZZ', HLS);
+    await respond('https://v.redd.it/m97uvy6cd2yh1/HLS_720.m3u8', HLS);
+    await respond('https://v.redd.it/m97uvy6cd2yh1/DASHPlaylist.mpd', 'application/dash+xml');
+    await file('https://v.redd.it/m97uvy6cd2yh1/CMAF_1080.mp4');
+    await respond('https://packaged-media.redd.it/m97uvy6cd2yh1/pb/m2-res_480p.mp4?e=1', 'video/mp4', { type: 'media' });
+    expect(await shownUrls()).toEqual([video.permalink, gif.permalink]);
+  });
+
+  it('folds the MP4 a GIF plays as under its post, under either of its names', async () => {
+    await respond(gif.player, 'video/mp4', { type: 'media' });
+    await read(video, gif);
+    await respond('https://preview.redd.it/monkey-cannon-v0-7ovuvqmuu2yh1.gif?width=640&format=mp4&s=1', 'video/mp4', { type: 'media' });
+    expect(await shownUrls()).toEqual([video.permalink, gif.permalink]);
+  });
+
+  it('on a feed, leaves a video no post holds in a row of its own, with no folder', async () => {
+    await read(video, gif);
+    await respond('https://v.redd.it/another1/HLSPlaylist.m3u8', HLS);
+    await read(video, gif);
+    const row = (await sniffer.forTab(TAB)).find((c) => c.kind === 'hls');
+    expect(row?.url).toBe('https://v.redd.it/another1/HLSPlaylist.m3u8');
+    expect(row?.folder).toBeUndefined();
+  });
+
+  it('on a post page, files a stream the post does not list where the post goes', async () => {
+    hooks.pageUrl = base.permalink;
+    await respond('https://embed.example/clip.m3u8', HLS);
+    await read({ ...base, type: 'link' }, gif);
+    const row = (await sniffer.forTab(TAB)).find((c) => c.kind === 'hls');
+    expect(row?.folder).toBe('Reddit/chill/cats/2026-10-27');
+  });
+
+  it('keeps the stream of a post whose files could not be read, filed where the post goes', async () => {
+    hooks.pageUrl = base.permalink;
+    await respond(video.player, HLS);
+    await read({ ...video, assets: [] });
+    const row = (await sniffer.forTab(TAB)).find((c) => c.kind === 'hls');
+    expect(row?.folder).toBe('Reddit/chill/cats/2026-10-27');
   });
 });

@@ -233,8 +233,8 @@ describe('downloadPattern', () => {
     expect(match('a.b+c.mp4', false, '/d/aXb+c.mp4')).toBe(false);
   });
   it('finds a file inside a post folder', () => {
-    expect(match('Reddit/pics/2026-10-28 me · Title [abc]', true, String.raw`C:\dl\Reddit\pics\2026-10-28 me · Title [abc]\01.jpg`)).toBe(true);
-    expect(match('Reddit/pics/2026-10-28 me · Title [abc]', true, String.raw`C:\dl\Reddit\pics\2026-10-28 me · Title [abc].json`)).toBe(false);
+    expect(match('Reddit/me/pics/2026-10-28/Title [OC]', true, String.raw`C:\dl\Reddit\me\pics\2026-10-28\Title [OC]\01.jpg`)).toBe(true);
+    expect(match('Reddit/me/pics/2026-10-28/Title [OC]', true, String.raw`C:\dl\Reddit\me\pics\2026-10-28\Title [OC].json`)).toBe(false);
   });
 });
 

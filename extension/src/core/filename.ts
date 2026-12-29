@@ -1,3 +1,5 @@
+import type { Candidate, Variant } from './types';
+
 /** Characters no path component may hold on Windows, plus `~`, which Chromium's download path check refuses too. */
 const ILLEGAL = new Set('<>:"/\\|?*~');
 /** Names Windows reserves, alone or before an extension; Chromium checks them on every OS. */
@@ -57,6 +59,13 @@ export function buildFilename(title: string, kind: string, container: string | u
   const ext = guessExtension(kind, container, mime, url);
   const q = variantLabel && /\d+x\d+/.test(variantLabel) ? ` [${/\d+x(\d+)/.exec(variantLabel)![1]}p]` : '';
   return `${base}${q}.${ext}`;
+}
+
+/** Where a candidate is saved, relative to the downloads folder: the name it was given, or its title in its folder. */
+export function candidateFilename(c: Candidate, variant?: Pick<Variant, 'audioOnly' | 'label'>): string {
+  if (c.saveAs) return c.saveAs;
+  const name = buildFilename(c.pageTitle, c.kind, variant?.audioOnly ? 'audio' : undefined, c.mime, c.url, variant?.label);
+  return c.folder ? `${c.folder}/${name}` : name;
 }
 
 function hostOf(url: string): string {

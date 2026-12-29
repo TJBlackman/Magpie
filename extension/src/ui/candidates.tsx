@@ -6,11 +6,11 @@ import { codecNames, describeVariant, fmtAgo, fmtBytes, fmtClock, fmtEstimate, f
 import { Badge, Button, Callout, COMPACT_TILE, CompactRow, IconButton, LiveBadge, MediaRow, MediaTile, ProgressRing, SMALL } from './components';
 import { IconCheck, IconCheckCircle, IconInfo, IconChevron, IconClock, IconDownload, IconFile, IconFilm, IconFolder, IconImages, IconLock, IconRadio, IconX } from './icons';
 import { postPath } from '../core/reddit';
-import { buildFilename, withTimestamp } from '../core/filename';
+import { candidateFilename, withTimestamp } from '../core/filename';
 
 /** The name the engine will give this download: the title, the quality when there is a choice, a time for a recording. */
 function fileFor(candidate: Candidate, variant: Variant | undefined): string {
-  const name = buildFilename(candidate.pageTitle, candidate.kind, variant?.audioOnly ? 'audio' : undefined, candidate.mime, candidate.url, variant?.label);
+  const name = candidateFilename(candidate, variant);
   return candidate.live ? withTimestamp(name, new Date()) : name;
 }
 
@@ -469,7 +469,7 @@ function Destination({ label, name, folder }: { label: string; name: string; fol
   const stem = name.slice(0, name.length - suffix.length);
   return (
     <span className="block min-w-0 flex-1">
-      <span className="block truncate text-mute">{label}</span>
+      <span className="line-clamp-2 break-words text-mute">{label}</span>
       <span className="mt-1 flex gap-1.5 text-fg2">
         {folder ? <IconFolder size={13} className="mt-[1.5px] shrink-0" /> : <IconFile size={13} className="mt-[1.5px] shrink-0" />}
         <span className="line-clamp-2 min-w-0 break-words">
@@ -481,7 +481,7 @@ function Destination({ label, name, folder }: { label: string; name: string; fol
   );
 }
 
-/** "Downloads/Reddit/EarthPorn/name" as a destination: the folders on the label line, the name below. */
+/** "Downloads/Reddit/wanderer/EarthPorn/2026-10-21/name" as a destination: the folders on the label line, the name below. */
 function splitPath(path: string): { folders: string; name: string } {
   const cut = path.lastIndexOf('/');
   return { folders: cut >= 0 ? path.slice(0, cut).split('/').join(' / ') : '', name: path.slice(cut + 1) };
@@ -675,7 +675,7 @@ export function QualitySheet({ candidate, thumbs, onClose, onStarted, onMissing 
         </div>
         {inspection && !error && saveAs && !candidate.archived && (
           <div className="mt-3 flex items-start gap-2 text-[11.5px] leading-4 text-mute" title={`Downloads/${saveAs}`} data-testid="save-as">
-            <SavePath path={`Downloads/${post ? saveAs.replace(/(\s*\[[^\]]*\])+(?=\.\w+$|$)/, '') : saveAs}`} files={post ? files : undefined} />
+            <SavePath path={`Downloads/${saveAs}`} files={post ? files : undefined} />
           </div>
         )}
         {drm && (

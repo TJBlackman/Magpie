@@ -1,5 +1,6 @@
 import { browser } from 'wxt/browser';
 import { candidateId, detect, manifestUrl, matchesFoldRule, sameRendition, sameStream } from '../core/detect';
+import { mediaId, postFolder, postIdOf } from '../core/reddit';
 import type { Candidate, Envelope, Inspection, MediaInfo, MediaKind } from '../core/types';
 import { pageTitleFor } from './pagetitle';
 
@@ -137,7 +138,9 @@ export class Sniffer {
   /**
    * The posts a Reddit tab shows, read from its page just now. A post already
    * listed keeps its row (and its id); a sniffed stream the post's player
-   * loaded folds under it. Posts no longer on the page stay, like any sighting.
+   * loaded folds under it. On a post's own page, a stream that is not the
+   * post's (an embed from another site) keeps its row and is saved in the
+   * post's folder. Posts no longer on the page stay, like any sighting.
    */
   async setPosts(tabId: number, posts: Candidate[]): Promise<void> {
     await this.restored;
@@ -160,9 +163,14 @@ export class Sniffer {
       }
       const row = tabMap.get(p.id)!;
       for (const other of tabMap.values()) {
-        if (other === row || other.parentId || other.kind === 'post' || !folds(row, other)) continue;
-        other.parentId = row.id;
-        changed = true;
+        if (other.parentId || other.kind === 'post') continue;
+        if (folds(row, other)) {
+          other.parentId = row.id;
+          changed = true;
+        } else if (p.post && postIdOf(other.pageUrl) === p.post.id && other.folder !== postFolder(p.post)) {
+          other.folder = postFolder(p.post);
+          changed = true;
+        }
       }
     }
     if (!changed) return;
@@ -404,10 +412,14 @@ export class Sniffer {
  * True when `child` belongs under `parent`. A manifest goes under a master
  * that lists it, reloads with a fresh token included. A plain file goes only
  * under an MPD, when one of its fold rules matches (see matchesFoldRule). A
- * post takes the HLS master its player loads, which it lists as a child.
+ * post takes whatever its player loads: the URLs it lists, and on Reddit's
+ * media hosts any URL of the same upload.
  */
 function folds(parent: Candidate, child: { url: string; kind: MediaKind }, exact = false): boolean {
-  if (parent.kind === 'post') return child.kind === 'hls' && listsChild(parent, child.url, true);
+  if (parent.kind === 'post') {
+    const id = mediaId(child.url);
+    return listsChild(parent, child.url, true) || (!!id && !!parent.children?.some((u) => mediaId(u) === id));
+  }
   if (child.kind === 'file') return parent.kind === 'dash' && !!parent.children?.some((rule) => matchesFoldRule(rule, child.url));
   return listsChild(parent, child.url, exact || parent.kind !== 'hls');
 }

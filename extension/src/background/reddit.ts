@@ -37,9 +37,9 @@ export async function readPosts(tabId: number, pageUrl: string): Promise<RedditP
 
 /**
  * The row for a post. Its id follows the permalink, so a second read of the
- * page updates the row instead of adding one. The player's HLS master is
- * listed as a child, so the stream the page loads when the video plays folds
- * under the post instead of getting a row of its own.
+ * page updates the row instead of adding one. What the player loads and the
+ * post's files are its children, so the stream the page fetches when a video
+ * or GIF plays folds under the post instead of getting a row of its own.
  */
 export function postCandidate(post: RedditPost, tab: { id: number; url: string; incognito?: boolean }, seenAt: number): Candidate {
   const c: Candidate = {
@@ -57,8 +57,8 @@ export function postCandidate(post: RedditPost, tab: { id: number; url: string; 
   };
   if (post.preview) c.thumb = post.preview;
   if (tab.incognito) c.incognito = true;
-  const children = post.assets.filter((a) => a.kind === 'hls').map((a) => manifestUrl(a.url));
-  if (children.length) c.children = children;
+  // A post with nothing to save hides nothing: the stream is then the only way to get the video.
+  if (post.assets.length) c.children = [...new Set([post.player, ...post.assets.map((a) => a.url)].filter(Boolean).map(manifestUrl))];
   return c;
 }
 

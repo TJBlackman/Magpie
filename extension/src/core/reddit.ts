@@ -117,6 +117,8 @@ export interface RedditPost {
   created: string;
   type: string;
   assets: RedditAsset[];
+  /** What the post's player loads, '' without one: the HLS master of a video, the capped MP4 of a GIF. */
+  player: string;
   preview: string;
   /** "Gallery, 20 images", "Video 1080p", "GIF", "Image, PNG". */
   summary: string;
@@ -168,6 +170,33 @@ function imageAsset(url: string, label: string): RedditAsset {
   return { url, kind: 'file', mime: IMAGE_MIME[ext] ?? 'image/' + (ext || 'jpeg'), label: `${label} · ${(ext || 'jpg').toUpperCase()}` };
 }
 
+/**
+ * The id Reddit's media hosts give an upload, '' for any other URL. A video
+ * has one id on v.redd.it (its playlists and segments) and on
+ * packaged-media.redd.it (its MP4s), and a GIF one on i.redd.it (the original)
+ * and preview.redd.it (the MP4 the player shows, `<id>.gif` or
+ * `<title>-v0-<id>.gif`), so it tells whose file a player is loading.
+ */
+export function mediaId(url: string): string {
+  try {
+    const { hostname, pathname } = new URL(url);
+    if (hostname === 'v.redd.it' || hostname === 'packaged-media.redd.it') return /^\/([a-z0-9]+)(\/|$)/i.exec(pathname)?.[1] ?? '';
+    if (hostname === 'i.redd.it' || hostname === 'preview.redd.it') return /^\/(?:.*-)?([a-z0-9]+)\.[a-z0-9]+$/i.exec(pathname)?.[1] ?? '';
+    return '';
+  } catch {
+    return '';
+  }
+}
+
+/** The id in a post page's address (`/r/<subreddit>/comments/<id>/...`), '' on a feed or a profile. */
+export function postIdOf(pageUrl: string): string {
+  try {
+    return /\/comments\/([a-z0-9]+)(\/|$)/i.exec(new URL(pageUrl).pathname)?.[1] ?? '';
+  } catch {
+    return '';
+  }
+}
+
 interface Packaged {
   url: string;
   height: number;
@@ -205,6 +234,7 @@ export function redditAssets(raw: RedditRaw): RedditPost {
     created: normalizeCreated(raw.created),
     type: raw.type,
     assets: [],
+    player: raw.playerSrc,
     preview: raw.preview,
     summary: '',
   };
@@ -242,28 +272,39 @@ function segment(name: string, fallback: string, max = 120): string {
   return cleanSegment(name, fallback, max);
 }
 
-/** `2026-10-13 thisecommercelife · The day all billionaires died [1x4toay]`: the post's name on disk. */
-export function postName(post: RedditPost): string {
-  const date = post.created.slice(0, 10);
-  const who = segment(post.author, '');
-  const lead = [date, who].filter(Boolean).join(' ');
+/** The post's name on disk: its title, with `[<post id>]` behind it when another post already has that name. */
+export function postName(post: RedditPost, withId = false): string {
   const title = segment(post.title, 'post', 100);
-  return `${lead ? `${lead} · ` : ''}${title} [${post.id}]`;
+  return withId ? `${title} [${post.id}]` : title;
+}
+
+/**
+ * The subreddit's folder. A post on someone's own profile is in no subreddit
+ * the page names (or in `u/<name>`); Reddit files it under `u_<name>`, and so
+ * does Magpie.
+ */
+function subredditFolder(post: RedditPost): string {
+  return segment(post.subreddit.replace(/^u\//, 'u_') || (post.author ? `u_${post.author}` : ''), 'unknown subreddit');
+}
+
+/** The folder a post's files go in, relative to the downloads folder. */
+export function postFolder(post: RedditPost): string {
+  return ['Reddit', segment(post.author, 'unknown user'), subredditFolder(post), post.created.slice(0, 10) || 'undated'].join('/');
 }
 
 /**
  * Where each asset is saved, relative to the downloads folder:
- *   Reddit/<subreddit>/<date> <author> · <title> [<post id>].<ext>          one file
- *   Reddit/<subreddit>/<date> <author> · <title> [<post id>]/01.<ext>       two or more
- * The date is the post's, in UTC. The post id keeps names unique across
- * posts with the same title, and names the post's URL: https://redd.it/<id>.
+ *   Reddit/<username>/<subreddit>/<date>/<title>.<ext>          one file
+ *   Reddit/<username>/<subreddit>/<date>/<title>/01.<ext>       two or more
+ * The date is the post's, in UTC. Every level is always there, so a post the
+ * page says less about does not end up a folder higher than the rest.
  */
-export function assetPaths(post: RedditPost): string[] {
-  const dir = ['Reddit', segment(post.subreddit || post.author, 'reddit'), postName(post)];
+export function assetPaths(post: RedditPost, withId = false): string[] {
+  const dir = `${postFolder(post)}/${postName(post, withId)}`;
   const ext = (a: RedditAsset) => (a.kind === 'hls' ? 'mp4' : extOf(a.url) || 'bin');
-  if (post.assets.length === 1) return [`${dir.slice(0, 2).join('/')}/${dir[2]}.${ext(post.assets[0]!)}`];
+  if (post.assets.length === 1) return [`${dir}.${ext(post.assets[0]!)}`];
   const width = String(post.assets.length).length;
-  return post.assets.map((a, i) => `${dir.join('/')}/${String(i + 1).padStart(Math.max(2, width), '0')}.${ext(a)}`);
+  return post.assets.map((a, i) => `${dir}/${String(i + 1).padStart(Math.max(2, width), '0')}.${ext(a)}`);
 }
 
 /** The folder (or the one file) a post was saved as, for history. */
@@ -273,13 +314,20 @@ export function postPath(post: RedditPost): string {
 }
 
 /**
- * The sidecar written beside a post's files once the last one is saved:
- * `post.json` in the post's folder, or `<name>.json` next to a single file.
+ * The sidecar of a post saved as `paths`: `post.json` in the post's folder, or
+ * `<name>.json` next to a single file. Every saved post has one, so it also
+ * tells whether a name is taken.
+ */
+export function sidecarPath(paths: string[]): string {
+  const first = paths[0] ?? '';
+  return paths.length === 1 ? `${first.replace(/\.[a-z0-9]+$/i, '')}.json` : `${first.slice(0, first.lastIndexOf('/'))}/post.json`;
+}
+
+/**
+ * The sidecar written beside a post's files once the last one is saved.
  * Everything the page said about the post, and where each file came from.
  */
 export function sidecar(post: RedditPost, paths: string[], downloadedAt: Date): { filename: string; json: string } {
-  const first = paths[0] ?? postPath(post);
-  const filename = paths.length === 1 ? first.replace(/\.[a-z0-9]+$/i, '') + '.json' : `${first.slice(0, first.lastIndexOf('/'))}/post.json`;
   const body = {
     source: 'reddit',
     id: post.id,
@@ -292,7 +340,7 @@ export function sidecar(post: RedditPost, paths: string[], downloadedAt: Date): 
     downloaded: downloadedAt.toISOString().replace(/\.\d{3}Z$/, 'Z'),
     files: post.assets.map((a, i) => ({ name: (paths[i] ?? '').slice((paths[i] ?? '').lastIndexOf('/') + 1), source: a.url })),
   };
-  return { filename, json: JSON.stringify(body, null, 2) + '\n' };
+  return { filename: sidecarPath(paths), json: JSON.stringify(body, null, 2) + '\n' };
 }
 
 /**

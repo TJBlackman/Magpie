@@ -5,7 +5,7 @@ import { setHeaderRule } from '../src/background/headers';
 import { pageTitleFor } from '../src/background/pagetitle';
 import { collectTab, mayHoldPosts, readPosts } from '../src/background/reddit';
 import { Archive } from '../src/background/archive';
-import { assetPaths, sidecar, type RedditPost } from '../src/core/reddit';
+import { assetPaths, sidecar, sidecarPath, type RedditPost } from '../src/core/reddit';
 import { downloadPattern, type ArchiveEntry } from '../src/core/archive';
 import { DEFAULT_SETTINGS, SETTINGS_KEY, normalizeSettings, type Settings } from '../src/core/settings';
 import { pickThumbs, withoutThumb, type ThumbMap } from '../src/core/thumbs';
@@ -249,6 +249,18 @@ export default defineBackground(() => {
   }
 
   /**
+   * True when a post was already saved under this name, or is being saved now:
+   * the same person can use one title twice in a day, and two galleries must
+   * not share a folder. Such a post gets its id behind its title.
+   */
+  async function nameTaken(paths: string[]): Promise<boolean> {
+    const file = sidecarPath(paths);
+    const saved = await browser.downloads.search({ filenameRegex: downloadPattern(file, false), limit: 1, exists: true }).catch(() => []);
+    // Windows and macOS see "Title" and "title" as one name.
+    return saved.length > 0 || [...sidecars.values()].some((s) => sidecarPath(s.paths).toLowerCase() === file.toLowerCase());
+  }
+
+  /**
    * Start every file of a post, one job each, in a group. The page is read
    * again first: packaged MP4 links expire within hours, and the row may be
    * older than that. A tab that moved on keeps the row's own list.
@@ -261,12 +273,12 @@ export default defineBackground(() => {
       if (fresh?.assets.length) post = fresh;
     }
     if (!post?.assets.length) return err(post?.note ?? 'Nothing to save for this post.');
-    const paths = assetPaths(post);
+    await sidecarsReady;
+    const paths = assetPaths(post, await nameTaken(assetPaths(post)));
     const groupId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
     const title = post.title || c.pageTitle;
     const group = { id: groupId, total: post.assets.length, candidateId: c.id, post: { url: c.url, pageUrl: c.pageUrl, pageTitle: title, incognito: c.incognito, kind: c.kind, thumb: c.thumb } };
     // Listed before the first job starts, so a post whose files save at once still gets its sidecar.
-    await sidecarsReady;
     sidecars.set(groupId, { post, paths, seen: false });
     persistSidecars();
     let first: Result<unknown> | null = null;

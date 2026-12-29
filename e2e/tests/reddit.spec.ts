@@ -1,7 +1,7 @@
 import type { Page } from '@playwright/test';
 import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { readdirSync, readFileSync } from 'node:fs';
+import { join, relative } from 'node:path';
 import { expect, expectAudioMatch, expectAvPair, expectFramesMatch, finished, newestEntry, test, view, type Magpie } from '../fixtures';
 import { testsiteDir } from '../paths';
 
@@ -58,7 +58,7 @@ async function startPost(popup: Page, part: string, files: number): Promise<stri
   await expect(sheet).toBeVisible();
   await expect(sheet.getByTestId('post-files').locator('li')).toHaveCount(files, { timeout: 15_000 });
   // "images" when every file is a picture, else "files".
-  await expect(sheet.getByTestId('start')).toHaveText(new RegExp(`^Download ${files} (file|image)${files === 1 ? '' : 's'}$`));
+  await expect(sheet.getByTestId('start')).toHaveText(new RegExp(`^Download ${files} (file|image)${files === 1 ? '' : 's'}( again)?$`));
   await popup.evaluate(() => {
     const seen = new Map<string, number>();
     (window as unknown as { __jobs: Map<string, number> }).__jobs = seen;
@@ -119,7 +119,7 @@ test('gallery: every original saved byte for byte into one folder, one history e
   await expect(popup.getByTestId('job-group').first()).toContainText('4 files');
 
   const { jobId, filename } = await finished(popup, previous);
-  expect(filename).toBe('Reddit/magpietest/2026-10-28 fixture · Four noisy squares [gal1]');
+  expect(filename).toBe('Reddit/fixture/magpietest/2026-10-28/Four noisy squares');
   await view(popup, 'History');
   const entry = popup.locator(`[data-testid="archive-entry"][data-job-id="${jobId}"]`);
   await expect(entry).toContainText('4 files');
@@ -153,7 +153,7 @@ test('gallery: every original saved byte for byte into one folder, one history e
   // Saved: the post stays on This page, gray, marked as downloaded with its folder and file count.
   await view(popup, 'This page');
   await expect(row).toHaveAttribute('data-state', 'archived');
-  await expect(row.getByTestId('archived-badge')).toHaveAttribute('title', /\[gal1\] \(4 files\)$/);
+  await expect(row.getByTestId('archived-badge')).toHaveAttribute('title', /Four noisy squares \(4 files\)$/);
 });
 
 test('gif: the original GIF, not the MP4 the player uses', async ({ magpie }) => {
@@ -161,13 +161,13 @@ test('gif: the original GIF, not the MP4 the player uses', async ({ magpie }) =>
   const previous = await newestEntry(popup);
   const [id] = await startPost(popup, '/comments/gif1/', 1);
   const { filename } = await finished(popup, previous);
-  expect(filename).toBe('Reddit/magpietest/2026-10-28 fixture · A test pattern [gif1].gif');
+  expect(filename).toBe('Reddit/fixture/magpietest/2026-10-28/A test pattern.gif');
   const file = await magpie.exportJob(popup, id!, 'reddit-gif.gif');
   expect(md5(readFileSync(file))).toBe(fixtureMd5('anim.gif'));
   // A single file gets its .json beside it, naming that one file.
   const { body } = await sidecarFor(popup, 'gif1');
   expect(body).toMatchObject({ type: 'gif', author: 'fixture', created: '2026-10-28T10:00:00Z' });
-  expect(body.files).toEqual([{ name: '2026-10-28 fixture · A test pattern [gif1].gif', source: 'http://127.0.0.1:8787/media/reddit/anim.gif' }]);
+  expect(body.files).toEqual([{ name: 'A test pattern.gif', source: 'http://127.0.0.1:8787/media/reddit/anim.gif' }]);
 });
 
 test('video: the largest packaged MP4, audio included, in one fetch', async ({ magpie }) => {
@@ -175,7 +175,7 @@ test('video: the largest packaged MP4, audio included, in one fetch', async ({ m
   const previous = await newestEntry(popup);
   const [id] = await startPost(popup, '/comments/vid1/', 1);
   const { filename } = await finished(popup, previous);
-  expect(filename).toBe('Reddit/magpietest/2026-10-28 fixture · Harbor with audio [vid1].mp4');
+  expect(filename).toBe('Reddit/fixture/magpietest/2026-10-28/Harbor with audio.mp4');
   const file = await magpie.exportJob(popup, id!, 'reddit-video.mp4');
   expect(md5(readFileSync(file))).toBe(fixtureMd5('m2-res_720p.mp4'));
   expectAvPair(file);
@@ -186,8 +186,70 @@ test('video without packaged MP4s: the HLS master at its best quality, audio mer
   const previous = await newestEntry(popup);
   const [id] = await startPost(popup, '/comments/hls1/', 1);
   const { filename } = await finished(popup, previous);
-  expect(filename).toBe('Reddit/magpietest/2026-10-28 fixture · Night train, HLS only [hls1].mp4');
+  expect(filename).toBe('Reddit/fixture/magpietest/2026-10-28/Night train, HLS only.mp4');
   const file = await magpie.exportJob(popup, id!, 'reddit-hls.mp4');
   expectFramesMatch(file, '720');
   expectAudioMatch(file);
+});
+
+/** What Reddit's player does as a post scrolls into view: fetch the video's HLS master, or load the GIF's MP4 in a <video>. */
+async function play(page: Page) {
+  await page.evaluate(async () => {
+    await fetch('/media/hls-fmp4/master.m3u8').then((r) => r.text());
+    const v = document.createElement('video');
+    v.muted = true;
+    v.src = '/media/reddit/m2-res_360p.mp4';
+    document.body.append(v);
+    await new Promise((r) => v.addEventListener('loadedmetadata', r, { once: true }));
+  });
+}
+
+test('playing posts: the streams their players load go under the posts, with no rows of their own', async ({ magpie }) => {
+  const { page, popup } = await openFeed(magpie);
+  const rows = popup.locator('[data-testid="candidate"]');
+  const posts = await rows.count();
+  await play(page);
+  // A stream nobody's player lists still gets a row, and says when the sniffer has caught up.
+  await page.evaluate(() => fetch('/media/hls-ts/index.m3u8').then((r) => r.text()));
+  await expect(popup.locator('[data-testid="candidate"][data-url*="/hls-ts/"]')).toBeVisible({ timeout: 15_000 });
+  const urls = await rows.evaluateAll((els) => els.map((e) => e.getAttribute('data-url')));
+  expect(urls.filter((u) => /hls-fmp4|m2-res_360p/.test(u ?? ''))).toEqual([]);
+  expect(urls).toHaveLength(posts + 1);
+});
+
+test('a post page: a stream the post does not list is still filed by user, subreddit and date', async ({ magpie }) => {
+  const url = 'http://127.0.0.1:8787/r/magpietest/comments/lnk1/an_article/';
+  const post = '<shreddit-post id="t3_lnk1" created-timestamp="2026-10-28T10:00:00.000000+0000" post-type="link" permalink="/r/magpietest/comments/lnk1/an_article/" content-href="https://example.com/clip" post-title="An article elsewhere" subreddit-prefixed-name="r/magpietest" author="fixture"></shreddit-post>';
+  await magpie.context.route(url, (r) => r.fulfill({ contentType: 'text/html', body: `<!doctype html><title>An embedded clip</title>${post}` }));
+  const page = await magpie.context.newPage();
+  await page.goto(url);
+  await page.evaluate(() => fetch('/media/hls-fmp4/master.m3u8').then((r) => r.text()));
+  const popup = await magpie.popupFor(page);
+  const dir = await magpie.keepNames(page);
+  await popup.locator('[data-testid="candidate"][data-url*="/hls-fmp4/"]').getByRole('button').first().click();
+  await expect(popup.getByTestId('save-as')).toHaveAttribute('title', /^Downloads\/Reddit\/fixture\/magpietest\/2026-10-28\/An embedded clip.*\.mp4$/, { timeout: 15_000 });
+  await popup.getByTestId('sheet').getByTestId('start').click();
+  const saved = () => readdirSync(dir, { recursive: true }).map((f) => String(f).replaceAll('\\', '/')).filter((f) => f.endsWith('.mp4'));
+  await expect.poll(saved, { timeout: 60_000 }).toEqual([expect.stringMatching(/^Reddit\/fixture\/magpietest\/2026-10-28\/An embedded clip.*\.mp4$/)]);
+});
+
+test('on disk: username, subreddit, date, title, and a name already taken gets the post id', async ({ magpie }) => {
+  const { page, popup } = await openFeed(magpie);
+  const dir = await magpie.keepNames(page);
+  const tree = () =>
+    readdirSync(dir, { recursive: true, withFileTypes: true })
+      .filter((f) => f.isFile())
+      .map((f) => relative(dir, join(f.parentPath, f.name)).replaceAll('\\', '/'))
+      .sort();
+  const at = 'Reddit/fixture/magpietest/2026-10-28';
+
+  await startPost(popup, '/comments/gif1/', 1);
+  await startPost(popup, '/comments/gal1/', 4);
+  const first = [`${at}/A test pattern.gif`, `${at}/A test pattern.json`, ...['01.png', '02.png', '03.png', '04.png', 'post.json'].map((n) => `${at}/Four noisy squares/${n}`)];
+  await expect.poll(tree, { timeout: 30_000 }).toEqual([...first].sort());
+  expect(md5(readFileSync(join(dir, at, 'Four noisy squares', '01.png')))).toBe(fixtureMd5('g1.png'));
+
+  await startPost(popup, '/comments/gal1/', 4);
+  const second = ['01.png', '02.png', '03.png', '04.png', 'post.json'].map((n) => `${at}/Four noisy squares [gal1]/${n}`);
+  await expect.poll(tree, { timeout: 30_000 }).toEqual([...first, ...second].sort());
 });

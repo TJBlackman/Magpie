@@ -3,7 +3,7 @@ import { manifestUrl, sameStream } from '../core/detect';
 import { availableRange, chooseAudio, parseMpd, utcTimingTime, videoLabel, type DashLive, type DashManifest, type DashRepresentation, type DashUtcTiming } from '../core/dash';
 import { fmtDuration, languageName } from '../core/format';
 import { segmentsFromSidx } from '../core/sidx';
-import { buildFilename, withPart, withTimestamp } from '../core/filename';
+import { candidateFilename, withPart, withTimestamp } from '../core/filename';
 import { err, ok, type Candidate, type Inspection, type Job, type MediaInfo, type Result, type Thumbnail, type Variant } from '../core/types';
 import { DEFAULT_SETTINGS, normalizeSettings, type Settings } from '../core/settings';
 import { makeEntry } from '../core/archive';
@@ -856,7 +856,7 @@ export class Engine {
       id: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
       candidateId: candidate.id,
       title: candidate.pageTitle || candidate.url,
-      filename: candidate.saveAs ?? buildFilename(candidate.pageTitle, candidate.kind, variant.audioOnly ? 'audio' : undefined, candidate.mime, candidate.url, variant.label),
+      filename: candidateFilename(candidate, variant),
       url: variant.uri,
       pageUrl: candidate.pageUrl,
       kind: candidate.kind,

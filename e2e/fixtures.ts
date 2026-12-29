@@ -16,12 +16,20 @@ export interface Magpie {
   popupFor(page: Page): Promise<Page>;
   /** Pull a finished job's file out of OPFS and write it to e2e/downloads. */
   exportJob(page: Page, jobId: string, name: string): Promise<string>;
+  /**
+   * Playwright renames every download it intercepts. This hands downloads back to the browser, which keeps the
+   * names and folders Magpie asks for, and returns the folder they go to, one of this test's own.
+   */
+  keepNames(page: Page): Promise<string>;
 }
 
 export const test = base.extend<{ magpie: Magpie }>({
   magpie: async ({}, use, testInfo) => {
     const userDataDir = join(downloadsDir, '..', 'user-data', `${testInfo.workerIndex}-${Date.now()}`);
-    mkdirSync(userDataDir, { recursive: true });
+    const savedDir = join(userDataDir, 'saved');
+    mkdirSync(savedDir, { recursive: true });
+    mkdirSync(join(userDataDir, 'Default'), { recursive: true });
+    writeFileSync(join(userDataDir, 'Default', 'Preferences'), JSON.stringify({ download: { default_directory: savedDir, prompt_for_download: false } }));
     mkdirSync(downloadsDir, { recursive: true });
     const context = await chromium.launchPersistentContext(userDataDir, {
       channel: 'chromium',
@@ -68,6 +76,11 @@ export const test = base.extend<{ magpie: Magpie }>({
         const out = join(downloadsDir, name);
         writeFileSync(out, Buffer.from(b64, 'base64'));
         return out;
+      },
+      async keepNames(page) {
+        const cdp = await context.newCDPSession(page);
+        await cdp.send('Browser.setDownloadBehavior', { behavior: 'default' });
+        return savedDir;
       },
     };
     await use(magpie);

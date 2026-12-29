@@ -13,6 +13,7 @@
  *   ?layout=list       start in the compact list instead of cards
  */
 import type { ArchiveEntry } from '../src/core/archive';
+import { assetPaths } from '../src/core/reddit';
 import { pickThumbs, withoutThumb } from '../src/core/thumbs';
 import { paintScene } from './paint';
 import { DEFAULT_SETTINGS, SETTINGS_KEY, normalizeSettings, type Settings } from '../src/core/settings';
@@ -66,7 +67,7 @@ function redditPost(id: string, t: Tab, title: string, count: number): Candidate
   const assets = Array.from({ length: count }, (_, i) => ({ url: `https://i.redd.it/${id}${i}.jpg`, kind: 'file' as const, mime: 'image/jpeg', label: `${i + 1} of ${count} · JPG` }));
   const permalink = `https://www.reddit.com/r/EarthPorn/comments/${id}/${title.toLowerCase().replace(/[^a-z0-9]+/g, '_')}/`;
   return cand(`p${id}`, t, title, permalink, 'post', {
-    post: { id, permalink, title, subreddit: 'EarthPorn', author: 'wanderer', created: '2026-10-21T14:03:00Z', type: count > 1 ? 'gallery' : 'image', assets, preview: '', summary: count > 1 ? `Gallery, ${count} images` : 'Image, JPG' },
+    post: { id, permalink, title, subreddit: 'EarthPorn', author: 'wanderer', created: '2026-10-21T14:03:00Z', type: count > 1 ? 'gallery' : 'image', assets, player: '', preview: '', summary: count > 1 ? `Gallery, ${count} images` : 'Image, JPG' },
     thumb: paintThumb(title),
   });
 }
@@ -308,12 +309,12 @@ function startPost(c: Candidate): Result<Job> {
   const assets = c.post?.assets ?? [];
   if (!assets.length) return err('Nothing to save for this post.');
   const group = `g${seq++}`;
-  const folder = `Reddit/${c.post!.subreddit}/${c.pageTitle} [${c.post!.id}]`;
+  const paths = assetPaths(c.post!);
   const jobs = assets.map((a, i): Job => ({
     id: `j${seq++}`,
     candidateId: `${c.id}~${i}`,
     title: c.pageTitle,
-    filename: assets.length === 1 ? `${folder}.jpg` : `${folder}/${String(i + 1).padStart(2, '0')}.jpg`,
+    filename: paths[i]!,
     url: a.url,
     kind: 'file',
     variantLabel: a.label,

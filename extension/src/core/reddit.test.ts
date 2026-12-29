@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { JSDOM } from 'jsdom';
 import { describe, expect, it } from 'vitest';
-import { assetAllowed, assetPaths, collectRedditPosts, normalizeCreated, parsePackaged, postName, postPath, redditAssets, sidecar, type RedditPost, type RedditRaw } from './reddit';
+import { assetAllowed, assetPaths, collectRedditPosts, mediaId, normalizeCreated, parsePackaged, postIdOf, postName, postPath, redditAssets, sidecar, sidecarPath, type RedditPost, type RedditRaw } from './reddit';
 
 /** Captures from reddit.com on 2026-10-28, one `shreddit-post` (or ad) element each, inline SVGs and scripts removed. */
 function fixture(name: string): string {
@@ -151,6 +151,30 @@ describe('redditAssets', () => {
   });
 });
 
+describe('mediaId', () => {
+  it('is the same for a post\'s files and what its player loads, on captured posts', () => {
+    for (const [name, id] of [['video', 'm97uvy6cd2yh1'], ['gif', '7ovuvqmuu2yh1'], ['crosspost', 'kf1pfd13v1xh1']] as const) {
+      const p = post(name);
+      expect([p.player, ...p.assets.map((a) => a.url)].map(mediaId), name).toEqual([id, id]);
+    }
+  });
+  it('reads a preview named after the title, and nothing off Reddit\'s media hosts', () => {
+    expect(mediaId('https://preview.redd.it/monkey-cannon-v0-7ovuvqmuu2yh1.gif?width=640')).toBe('7ovuvqmuu2yh1');
+    expect(mediaId('https://www.reddit.com/gallery/abc')).toBe('');
+    expect(mediaId('https://cdn.example/m97uvy6cd2yh1/a.m3u8')).toBe('');
+    expect(mediaId('')).toBe('');
+  });
+});
+
+describe('postIdOf', () => {
+  it('reads the id of a post page, and none on a feed', () => {
+    expect(postIdOf('https://www.reddit.com/r/cats/comments/1ywdk1j/ear_scratches_broke_my_cat/')).toBe('1ywdk1j');
+    expect(postIdOf('https://www.reddit.com/user/x/comments/1ywdk1j')).toBe('1ywdk1j');
+    expect(postIdOf('https://www.reddit.com/r/cats/')).toBe('');
+    expect(postIdOf('')).toBe('');
+  });
+});
+
 describe('normalizeCreated', () => {
   it('turns Reddit\'s timestamp into plain UTC ISO 8601', () => {
     expect(normalizeCreated('2026-10-13T11:04:05.164000+0000')).toBe('2026-10-13T11:04:05Z');
@@ -165,47 +189,58 @@ describe('normalizeCreated', () => {
   });
 });
 
-const video: RedditPost = { id: 'a1', permalink: 'https://www.reddit.com/r/odd/comments/a1/who/', title: 'Who: me? <yes>', subreddit: 'odd', author: 'x', created: '2026-01-02T03:04:05Z', type: 'video', preview: '', summary: '', assets: [{ url: 'https://v.redd.it/a1/HLSPlaylist.m3u8?x=1', kind: 'hls', mime: '', label: '' }] };
+const video: RedditPost = { id: 'a1', permalink: 'https://www.reddit.com/r/odd/comments/a1/who/', title: 'Who: me? <yes>', subreddit: 'odd', author: 'x', created: '2026-01-02T03:04:05Z', type: 'video', player: '', preview: '', summary: '', assets: [{ url: 'https://v.redd.it/a1/HLSPlaylist.m3u8?x=1', kind: 'hls', mime: '', label: '' }] };
 
 describe('assetPaths', () => {
-  it('one file goes under the subreddit, named after the date, author and post', () => {
+  it('one file: Reddit, username, subreddit, date, then the title', () => {
     const p = post('image');
-    expect(postName(p)).toBe('2026-10-28 ex_cep_tion · Glau Pass [3840x2160] [1xhnxk5]');
-    expect(assetPaths(p)).toEqual(['Reddit/wallpaper/2026-10-28 ex_cep_tion · Glau Pass [3840x2160] [1xhnxk5].png']);
+    expect(assetPaths(p)).toEqual(['Reddit/ex_cep_tion/wallpaper/2026-10-28/Glau Pass [3840x2160].png']);
     expect(postPath(p)).toBe(assetPaths(p)[0]);
   });
 
-  it('a gallery gets a folder with numbered files', () => {
+  it('a gallery is a folder named after the title, with numbered files', () => {
     const p = post('gallery');
     const paths = assetPaths(p);
-    expect(paths[0]).toBe('Reddit/comics/2026-10-13 thisecommercelife · The day all billionaires died… [1x4toay]/01.png');
-    expect(paths[19]).toBe('Reddit/comics/2026-10-13 thisecommercelife · The day all billionaires died… [1x4toay]/20.png');
-    expect(postPath(p)).toBe('Reddit/comics/2026-10-13 thisecommercelife · The day all billionaires died… [1x4toay]');
+    expect(paths[0]).toBe('Reddit/thisecommercelife/comics/2026-10-13/The day all billionaires died…/01.png');
+    expect(paths[19]).toBe('Reddit/thisecommercelife/comics/2026-10-13/The day all billionaires died…/20.png');
+    expect(postPath(p)).toBe('Reddit/thisecommercelife/comics/2026-10-13/The day all billionaires died…');
+  });
+
+  it('a name another post has gets the post id', () => {
+    expect(assetPaths(video, true)).toEqual(['Reddit/x/odd/2026-01-02/Who me yes [a1].mp4']);
+    expect(assetPaths(post('gallery'), true)[0]).toBe('Reddit/thisecommercelife/comics/2026-10-13/The day all billionaires died… [1x4toay]/01.png');
   });
 
   it('an HLS asset saves as mp4, and reserved characters leave every segment', () => {
-    expect(assetPaths(video)).toEqual(['Reddit/odd/2026-01-02 x · Who me yes [a1].mp4']);
+    expect(assetPaths(video)).toEqual(['Reddit/x/odd/2026-01-02/Who me yes.mp4']);
   });
 
-  it('a post without a date or author drops those parts; without a subreddit it goes under the author', () => {
-    const p: RedditPost = { id: 'a1', permalink: '', title: 't', subreddit: '', author: 'someone', created: '', type: 'image', preview: '', summary: '', assets: [{ url: 'https://i.redd.it/a.jpg', kind: 'file', mime: 'image/jpeg', label: '' }] };
-    expect(assetPaths(p)).toEqual(['Reddit/someone/someone · t [a1].jpg']);
-    expect(postName({ ...p, author: '' })).toBe('t [a1]');
+  it('a crosspost goes under the user who crossposted it', () => {
+    expect(postPath(post('crosspost'))).toBe('Reddit/has_some_chill/LivingBackgrounds/2026-10-24/Found on SCRYR Faerie.mp4');
   });
 
-  it('a long title is cut so the folder name stays under Chrome\'s limit', () => {
-    const p = { ...video, title: 'x'.repeat(300) };
-    expect(postName(p)).toBe(`2026-01-02 x · ${'x'.repeat(100)} [a1]`);
+  it('a post on a profile goes in the u_ folder Reddit gives it', () => {
+    expect(assetPaths({ ...video, subreddit: '' })).toEqual(['Reddit/x/u_x/2026-01-02/Who me yes.mp4']);
+    expect(assetPaths({ ...video, subreddit: 'u/x' })).toEqual(['Reddit/x/u_x/2026-01-02/Who me yes.mp4']);
+  });
+
+  it('a missing fact never drops a level', () => {
+    expect(assetPaths({ ...video, author: '', subreddit: '', created: '', title: '' })).toEqual(['Reddit/unknown user/unknown subreddit/undated/post.mp4']);
+    expect(assetPaths({ ...video, author: '[deleted]' })).toEqual(['Reddit/[deleted]/odd/2026-01-02/Who me yes.mp4']);
+  });
+
+  it('a long title is cut so the name stays under Chrome\'s limit', () => {
+    expect(postName({ ...video, title: 'x'.repeat(300) })).toBe('x'.repeat(100));
   });
 
   it('invisible characters, reserved names and ~ never reach the downloads API', () => {
     // A zero width joiner inside an emoji sequence, a soft hyphen, a bidi mark: Chromium and Firefox refuse paths holding them.
-    expect(postName({ ...video, title: 'Me when it compiles \u{1F937}\u200D\u2642\uFE0F \u00ADsoft \u200Fmark' })).toBe('2026-01-02 x · Me when it compiles \u{1F937}\u2642\uFE0F soft mark [a1]');
-    expect(postName({ ...video, title: '~500 photos', author: 'u~ser' })).toBe('2026-01-02 u ser · 500 photos [a1]');
-    expect(assetPaths({ ...video, subreddit: 'aux' })[0]).toBe('Reddit/_aux/2026-01-02 x · Who me yes [a1].mp4');
-    expect(postName({ ...video, created: '', author: '', title: '...hidden' })).toBe('hidden [a1]');
+    expect(postName({ ...video, title: 'Me when it compiles \u{1F937}\u200D\u2642\uFE0F \u00ADsoft \u200Fmark' })).toBe('Me when it compiles \u{1F937}\u2642\uFE0F soft mark');
+    expect(assetPaths({ ...video, title: '~500 photos', author: 'u~ser' })).toEqual(['Reddit/u ser/odd/2026-01-02/500 photos.mp4']);
+    expect(assetPaths({ ...video, author: 'con', subreddit: 'aux', title: 'nul' })).toEqual(['Reddit/_con/_aux/2026-01-02/_nul.mp4']);
+    expect(postName({ ...video, title: '...hidden' })).toBe('hidden');
     // Cut between characters, never inside a surrogate pair.
-    expect(postName({ ...video, title: '\u{1F600}'.repeat(120) })).toBe(`2026-01-02 x · ${'\u{1F600}'.repeat(100)} [a1]`);
+    expect(postName({ ...video, title: '\u{1F600}'.repeat(120) })).toBe('\u{1F600}'.repeat(100));
   });
 });
 
@@ -214,7 +249,7 @@ describe('sidecar', () => {
     const p = post('gallery');
     const paths = assetPaths(p);
     const s = sidecar(p, paths, new Date('2026-10-28T19:20:00.123Z'));
-    expect(s.filename).toBe('Reddit/comics/2026-10-13 thisecommercelife · The day all billionaires died… [1x4toay]/post.json');
+    expect(s.filename).toBe('Reddit/thisecommercelife/comics/2026-10-13/The day all billionaires died…/post.json');
     const body = JSON.parse(s.json);
     expect(body).toMatchObject({
       source: 'reddit',
@@ -233,10 +268,14 @@ describe('sidecar', () => {
     expect(s.json.endsWith('\n')).toBe(true);
   });
 
+  it('a title with a dot in it keeps the whole title', () => {
+    expect(sidecarPath(assetPaths({ ...video, title: 'Mod v1.2' }))).toBe('Reddit/x/odd/2026-01-02/Mod v1.2.json');
+  });
+
   it('a single file gets a .json beside it', () => {
     const s = sidecar(video, assetPaths(video), new Date(0));
-    expect(s.filename).toBe('Reddit/odd/2026-01-02 x · Who me yes [a1].json');
-    expect(JSON.parse(s.json).files).toEqual([{ name: '2026-01-02 x · Who me yes [a1].mp4', source: 'https://v.redd.it/a1/HLSPlaylist.m3u8?x=1' }]);
+    expect(s.filename).toBe('Reddit/x/odd/2026-01-02/Who me yes.json');
+    expect(JSON.parse(s.json).files).toEqual([{ name: 'Who me yes.mp4', source: 'https://v.redd.it/a1/HLSPlaylist.m3u8?x=1' }]);
   });
 });
 
