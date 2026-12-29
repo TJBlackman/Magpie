@@ -100,11 +100,27 @@ export function LiveBadge() {
 }
 
 /**
+ * The check mark over the frame of media already downloaded, the same on every
+ * tab. The frame under it steps back a little; the rest of the card does not
+ * change. `tip` says when it was saved and under what name.
+ */
+export function SavedMark({ tip, className = 'size-[18px]', check = 12 }: { tip: string; className?: string; check?: number }) {
+  return (
+    <span role="img" aria-label="Downloaded" title={tip} data-testid="archived-badge" className="absolute inset-0 flex items-center justify-center bg-[#0b0c0d]/45">
+      <span className={`flex items-center justify-center rounded-full bg-shine text-shine-ink shadow-[0_2px_10px_rgba(0,0,0,.55)] ${className}`}>
+        <IconCheck size={check} />
+      </span>
+    </span>
+  );
+}
+
+/**
  * The 16:9 slot at the left of every row: a frame of the stream once one is
  * captured, else an icon on a quiet gradient. Live streams pulse either way.
  * `corner` is drawn over the bottom right, like a length on a video player.
+ * `saved` is the tooltip of the check mark over media already downloaded.
  */
-export function MediaTile({ kind, live, locked, thumb, muted, corner, className = 'h-10 w-[71px]' }: { kind: MediaKind; live?: boolean; locked?: boolean; thumb?: string; muted?: boolean; corner?: ReactNode; className?: string }) {
+export function MediaTile({ kind, live, locked, thumb, muted, saved, corner, className = 'h-10 w-[71px]' }: { kind: MediaKind; live?: boolean; locked?: boolean; thumb?: string; muted?: boolean; saved?: string; corner?: ReactNode; className?: string }) {
   return (
     <div className={`relative ${className} shrink-0`}>
       <div className={`relative size-full overflow-hidden rounded-lg shadow-[0_2px_6px_rgba(0,0,0,.4)] bg-gradient-to-br from-panel3 to-panel2 ${live && !thumb ? 'text-live' : 'text-dim'}`}>
@@ -114,6 +130,7 @@ export function MediaTile({ kind, live, locked, thumb, muted, corner, className 
           <div className={`flex size-full items-center justify-center ${locked ? 'bg-[repeating-linear-gradient(135deg,rgba(255,255,255,.035)_0_6px,transparent_6px_12px)]' : ''} ${muted ? 'opacity-50' : ''}`}>{locked ? <IconLock size={17} /> : live ? <IconRadio size={17} className="pulse" /> : kind === 'post' ? <IconImages size={17} /> : <IconFilm size={17} />}</div>
         )}
         {thumb && <span className="pointer-events-none absolute inset-0 rounded-lg ring-1 ring-white/[0.08] ring-inset" />}
+        {saved && <SavedMark tip={saved} />}
         {corner && <span className={`absolute right-1 bottom-1 rounded-[4px] px-1 text-[10px] leading-[13px] font-medium tabular-nums bg-black/65 text-text`}>{corner}</span>}
       </div>
     </div>
@@ -229,7 +246,7 @@ export function MediaRow({
   action?: ReactNode;
   onOpen?: () => void;
   openTip?: string;
-  /** Already downloaded or in the queue: the frame and title step back, the meta line stays readable. */
+  /** Media that cannot be saved: the title steps back, the meta line stays readable. */
   dim?: boolean;
   attrs?: Record<string, string | number | undefined>;
   children?: ReactNode;
@@ -490,21 +507,6 @@ export function Toggle({ on }: { on: boolean }) {
     <span className={`relative inline-block h-[18px] w-8 shrink-0 rounded-full transition-colors ${on ? 'bg-shine' : 'bg-[#6e737a]'}`}>
       <span className={`absolute top-[3px] left-[3px] size-3 rounded-full bg-white shadow-[0_0_0_1px_rgba(0,0,0,.35),0_1px_2px_rgba(0,0,0,.4)] transition-transform ${on ? 'translate-x-3.5' : ''}`} />
     </span>
-  );
-}
-
-/** Shows or hides media the history already has: one line at the top of the list. Nothing when there is none. */
-export function DownloadedToggle({ count, shown, onToggle }: { count: number; shown: boolean; onToggle: () => void }) {
-  if (!count) return null;
-  return (
-    <div className="flex h-8 shrink-0 items-center justify-between gap-2 text-[12px] text-mute">
-      <span className="min-w-0 truncate text-[13px] font-medium text-mute">
-        Already downloaded<span className="ml-1.5 font-medium text-dim tabular-nums">{count}</span>
-      </span>
-      <button type="button" role="switch" aria-checked={shown} aria-label="Show downloaded" onClick={onToggle} className="-mr-2.5 inline-flex h-8 shrink-0 items-center rounded-lg px-2.5 text-[12.5px] font-semibold text-[#83f3e5] transition-colors hover:bg-shine/10">
-        {shown ? 'Hide' : 'Show'}
-      </button>
-    </div>
   );
 }
 

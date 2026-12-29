@@ -2,8 +2,8 @@ import { memo, useEffect, useState } from 'react';
 import { useDialogFocus } from './focus';
 import type { Archived, Candidate, Inspection, Variant } from '../core/types';
 import { api } from './api';
-import { codecNames, describeVariant, fmtAgo, fmtBytes, fmtClock, fmtEstimate, fmtHeight, hostOf, siteOf, sourceLabel } from './format';
-import { Badge, Button, Callout, COMPACT_TILE, CompactRow, IconButton, LiveBadge, MediaRow, MediaTile, ProgressRing, SMALL } from './components';
+import { codecNames, describeVariant, fmtAgo, fmtBytes, fmtClock, fmtEstimate, fmtHeight, hostOf, qualityOfFile, siteOf, sourceLabel } from './format';
+import { Badge, Button, Callout, COMPACT_TILE, CompactRow, IconButton, LiveBadge, MediaRow, MediaTile, ProgressRing, SavedMark, SMALL } from './components';
 import { IconCheck, IconCheckCircle, IconInfo, IconChevron, IconClock, IconDownload, IconFile, IconFilm, IconFolder, IconImages, IconLock, IconRadio, IconX } from './icons';
 import { postPath } from '../core/reddit';
 import { candidateFilename, withTimestamp } from '../core/filename';
@@ -42,8 +42,9 @@ function sourceParts(candidate: Candidate, tagged: boolean): { lead: string; res
   const est = fmtEstimate(candidate.info?.bitrate, candidate.info?.duration);
   const size = est || (candidate.kind === 'file' && candidate.contentLength ? fmtBytes(candidate.contentLength) : '');
   // The count of qualities tells that the card opens a choice; the arrow takes the best.
-  const choice = candidate.info?.qualities && !candidate.archived ? `${candidate.info.qualities} qualities` : '';
-  const lead = [fmtHeight(candidate.info?.height), size, choice].filter(Boolean).join(' · ');
+  const choice = candidate.info?.qualities ? `${candidate.info.qualities} qualities` : '';
+  // Saved media is not read again, so its quality comes from the name it was saved under.
+  const lead = [fmtHeight(candidate.info?.height) || qualityOfFile(candidate.archived?.file ?? ''), size, choice].filter(Boolean).join(' · ');
   // Before the stream is read, the file name tells apart streams that share a page title. Once a frame or the size is known, it is noise.
   const showFile = !lead && !candidate.info && !candidate.thumb && !!file && !tagged;
   // The host only fills a line that would otherwise be empty: a CDN name says nothing new.
@@ -61,14 +62,14 @@ function Source({ candidate, lead, rest, cue }: { candidate: Candidate; lead: st
       {lead && <span className="tabular-nums">{lead}</span>}
       {rest && `${lead ? ' · ' : ''}${rest}`}
       {/* The chevron is the card's cue that a click opens the sheet. Rows draw it on the right instead, unless they have a count of qualities. */}
-      {(cue || (lead && !candidate.archived && !candidate.info?.drm)) && CUE}
+      {(cue || (lead && !candidate.info?.drm)) && CUE}
     </span>
   );
 }
 
-/** A status tag shows on the card: live, queued or running, saved, protected, or half a stream. */
+/** A status tag shows on the card: live, queued or running, protected, or half a stream. */
 function tagged(candidate: Candidate, job?: CardJob): boolean {
-  return !!job || !!candidate.live || !!candidate.archived || !!candidate.info?.drm || !!candidate.tracks;
+  return !!job || !!candidate.live || !!candidate.info?.drm || !!candidate.tracks;
 }
 
 /** The corner of a post's frame: how many files it holds. */
@@ -91,11 +92,11 @@ export interface CardJob {
   elapsed?: number;
 }
 
-/** The tags of a card: status only (live, queued, downloading, saved, protected). The format lives in the sheet. */
+/** The tags of a card: status only (live, queued, downloading, protected). The format lives in the sheet, and so does Saved: a card says it with a check mark on its frame. */
 function StatusTags({ candidate, job, inSheet }: { candidate: Candidate; job?: CardJob; inSheet?: boolean }) {
   return (
     <>
-      {job && !candidate.archived && (
+      {job && (
         <span data-testid="queued-badge" title="On the Downloads tab" className="shrink-0">
           {candidate.live && !job.queued ? (
             <>
@@ -120,7 +121,7 @@ function StatusTags({ candidate, job, inSheet }: { candidate: Candidate; job?: C
           <LiveBadge />
         </span>
       )}
-      {candidate.tracks && !candidate.archived && (
+      {candidate.tracks && (
         <span data-testid="tracks-badge" className="shrink-0" title={candidate.tracks === 'video' ? 'This playlist carries video only, and Magpie has not seen one with its sound' : 'This playlist carries sound only, without a picture'}>
           <Badge tone="warn">{candidate.tracks === 'video' ? 'No sound' : 'Audio only'}</Badge>
         </span>
@@ -133,15 +134,12 @@ function StatusTags({ candidate, job, inSheet }: { candidate: Candidate; job?: C
           </Badge>
         </span>
       )}
-      {candidate.archived && (
-        <span data-testid="archived-badge" className="shrink-0" title={`Downloaded ${savedAs(candidate.archived)}`}>
-          <Badge tone="saved">
-            <IconCheck size={11} className="-ml-px" />
-            Saved
-          </Badge>
-        </span>
+      {candidate.archived && inSheet && (
+        <Badge tone="saved">
+          <IconCheck size={11} className="-ml-px" />
+          Saved
+        </Badge>
       )}
-      {candidate.archived && !inSheet && <span className="shrink-0 text-mute">{fmtAgo(candidate.archived.at).replace(/^./, (ch) => ch.toUpperCase())}</span>}
     </>
   );
 }
@@ -151,7 +149,6 @@ function Meta({ candidate, job, cue }: { candidate: Candidate; job?: CardJob; cu
   return (
     <>
       <StatusTags candidate={candidate} job={job} />
-      {candidate.archived && (candidate.kind === 'post' || src.lead || src.rest) && <span className="shrink-0 text-dim" aria-hidden="true">·</span>}
       {candidate.kind === 'post' ? (
         <span className="min-w-0 flex-1 truncate" title={candidate.url}>
           {postLabel(candidate)}
@@ -167,14 +164,24 @@ function Meta({ candidate, job, cue }: { candidate: Candidate; job?: CardJob; cu
 }
 
 /** The glyph at the right of a card. It says what opening the card leads to; a running job shows its progress instead. */
-/** Fresh media Magpie can save: one click on its arrow saves it at the best quality. Media already saved goes through the sheet, which says so. */
-function quickable(candidate: Candidate): boolean {
-  return !candidate.archived && !candidate.info?.drm && (candidate.kind !== 'post' || (candidate.post?.assets.length ?? 0) > 0);
+/** Media Magpie can save, saved already or not. */
+function savable(candidate: Candidate): boolean {
+  return !candidate.info?.drm && (candidate.kind !== 'post' || (candidate.post?.assets.length ?? 0) > 0);
 }
 
-/** The first media one click can save, with a frame to show, leads the page in its own card. */
+/** Fresh media Magpie can save: one click on its arrow saves it at the best quality. Media already saved goes through the sheet, which says so. */
+function quickable(candidate: Candidate): boolean {
+  return !candidate.archived && savable(candidate);
+}
+
+/** The first media Magpie can save, with a frame to show, leads the page in its own card. It keeps that place once it is saved. */
 export function leads(candidate: Candidate, thumbs: boolean, job?: CardJob): boolean {
-  return thumbs && !!candidate.thumb && !job && quickable(candidate);
+  return thumbs && !!candidate.thumb && !job && savable(candidate);
+}
+
+/** The tooltip of a card's check mark, undefined for media not downloaded yet. A second download that runs shows its progress instead. */
+function savedTip(candidate: Candidate, job?: CardJob): string | undefined {
+  return candidate.archived && !job ? `Downloaded ${savedAs(candidate.archived)}` : undefined;
 }
 
 /** What one click on the arrow does, shown in place of the meta line while the arrow is hovered or focused. */
@@ -275,26 +282,29 @@ function CardAction({ candidate, job }: { candidate: Candidate; job?: CardJob })
 /**
  * One piece of media on a page. The whole card opens the quality sheet.
  * `job` is its download on the Downloads tab, if any: the card shows the
- * progress, and opening it shows that job instead of starting another. Only
- * media already downloaded steps back. Memoized, since the list re-renders
- * with every progress event; `onOpen` must be a stable function for that to pay off.
+ * progress, and opening it shows that job instead of starting another. Media
+ * already downloaded looks the same as the rest, with a check mark over its
+ * frame. Memoized, since the list re-renders with every progress event;
+ * `onOpen` must be a stable function for that to pay off. Downloads lists the
+ * page's saved media with the same card, under a test id of its own.
  */
-export const CandidateCard = memo(function CandidateCard({ candidate, thumbs, job, onOpen, onQuick, hero, tile, compact, autoBest }: { candidate: Candidate; thumbs: boolean; job?: CardJob; onOpen: (candidate: Candidate, queuedJobId?: string) => void; onQuick: (candidate: Candidate) => void; hero?: boolean; tile?: boolean; compact?: boolean; autoBest?: boolean }) {
+export const CandidateCard = memo(function CandidateCard({ candidate, thumbs, job, onOpen, onQuick, hero, tile, compact, autoBest, testId = 'candidate' }: { candidate: Candidate; thumbs: boolean; job?: CardJob; onOpen: (candidate: Candidate, queuedJobId?: string) => void; onQuick: (candidate: Candidate) => void; hero?: boolean; tile?: boolean; compact?: boolean; autoBest?: boolean; testId?: string }) {
   // Without "Always download the highest quality", the arrow on a video with a choice of qualities opens the sheet.
   const asks = !autoBest && candidate.kind !== 'post' && (candidate.info?.qualities ?? 0) > 1;
   const full = candidate.pageTitle || sourceLabel(candidate.url);
   const title = candidate.kind === 'post' ? full.replace(/(\s*\[[^\]]*\])+\s*$/, '') || full : full;
   const duration = candidate.info?.duration ?? candidate.archived?.secs;
   const files = candidate.post?.assets.length ?? 0;
-  const attrs = { 'data-testid': 'candidate', 'data-url': candidate.url, 'data-state': candidate.archived ? 'archived' : job ? 'queued' : 'fresh' };
+  const saved = savedTip(candidate, job);
+  const attrs = { 'data-testid': testId, 'data-url': candidate.url, 'data-state': candidate.archived ? 'archived' : job ? 'queued' : 'fresh' };
   if (compact) {
-    // One line: a status tag when there is one (live, queued, running, saved, protected), else the quality and size.
+    // One line: a status tag when there is one (live, queued, running, protected), else the quality and size.
     const size = fmtEstimate(candidate.info?.bitrate, candidate.info?.duration) || (candidate.kind === 'file' && candidate.contentLength ? fmtBytes(candidate.contentLength) : '');
-    const facts = candidate.kind === 'post' ? (files > 1 ? `${files} files` : postLabel(candidate).split(' · ').pop()) : [fmtHeight(candidate.info?.height), size].filter(Boolean).join(' · ');
+    const facts = candidate.kind === 'post' ? (files > 1 ? `${files} files` : postLabel(candidate).split(' · ').pop()) : [fmtHeight(candidate.info?.height) || qualityOfFile(candidate.archived?.file ?? ''), size].filter(Boolean).join(' · ');
     return (
       <CompactRow
         attrs={attrs}
-        tile={<MediaTile kind={candidate.kind} live={candidate.live} locked={!!candidate.info?.drm && !candidate.archived} thumb={thumbs ? candidate.thumb : undefined} muted={!!candidate.archived} className={COMPACT_TILE} />}
+        tile={<MediaTile kind={candidate.kind} live={candidate.live} locked={!!candidate.info?.drm && !candidate.archived} thumb={thumbs ? candidate.thumb : undefined} saved={saved} className={COMPACT_TILE} />}
         title={title}
         titleTip={full}
         titleTestId="candidate-title"
@@ -302,9 +312,9 @@ export const CandidateCard = memo(function CandidateCard({ candidate, thumbs, jo
         asideTip={candidate.url}
         onOpen={() => onOpen(candidate, job?.id)}
         openTip={
-          candidate.archived ? 'Already downloaded. Download it again' : job ? 'Already downloading. Show it in Downloads' : candidate.info?.drm ? "Copy protected (DRM). Magpie can't save it" : candidate.live ? 'Record this stream' : (autoBest ? 'Choose a quality, or use the arrow to download the best one now' : 'Choose a quality')
+          job ? 'Already downloading. Show it in Downloads' : candidate.archived ? 'Already downloaded. Show the file or download it again' : candidate.info?.drm ? "Copy protected (DRM). Magpie can't save it" : candidate.live ? 'Record this stream' : (autoBest ? 'Choose a quality, or use the arrow to download the best one now' : 'Choose a quality')
         }
-        dim={!!candidate.archived || (!!candidate.info?.drm && !job)}
+        dim={!!candidate.info?.drm && !job}
         action={<CardAction candidate={candidate} job={job} />}
         overlay={!job && quickable(candidate) ? <QuickAction candidate={candidate} onQuick={onQuick} asks={asks} /> : job && candidate.live && !job.queued ? <StopAction job={job} row /> : undefined}
       />
@@ -324,10 +334,10 @@ export const CandidateCard = memo(function CandidateCard({ candidate, thumbs, jo
         )}
       </>
     ) : undefined;
-  const openTip = candidate.archived
-    ? 'Already downloaded. Download it again'
-    : job
-      ? 'Already downloading. Show it in Downloads'
+  const openTip = job
+    ? 'Already downloading. Show it in Downloads'
+    : candidate.archived
+      ? 'Already downloaded. Show the file or download it again'
       : candidate.info?.drm
         ? "Copy protected (DRM). Magpie can't save it"
         : candidate.live
@@ -335,7 +345,7 @@ export const CandidateCard = memo(function CandidateCard({ candidate, thumbs, jo
           : candidate.kind === 'post'
             ? 'Download every file of this post'
             : (autoBest ? 'Choose a quality, or use the arrow to download the best one now' : 'Choose a quality');
-  // The first media one click can save leads the page: its frame fills the card, its title sits on it.
+  // The first media Magpie can save leads the page: its frame fills the card, its title sits on it.
   if (hero && leads(candidate, thumbs, job))
     return (
       <div {...attrs} className="group relative isolate overflow-hidden rounded-[18px] bg-[#1b1e21] shadow-[0_14px_34px_rgba(0,0,0,.5)] outline-offset-2 outline-text transition-[box-shadow,transform] duration-200 hover:-translate-y-px hover:shadow-[0_18px_40px_rgba(0,0,0,.6)] has-[.row-main:focus-visible]:outline-2">
@@ -343,9 +353,10 @@ export const CandidateCard = memo(function CandidateCard({ candidate, thumbs, jo
         <button type="button" onClick={() => onOpen(candidate)} title={openTip} className="row-main relative block h-[200px] w-full text-left focus-visible:outline-none">
           <img src={candidate.thumb} alt="" data-testid="thumb" draggable={false} className="absolute -inset-px h-[calc(100%+2px)] w-[calc(100%+2px)] max-w-none object-cover transition-[transform,filter] duration-700 ease-out group-hover:scale-[1.035] group-hover:brightness-[1.08] group-has-[.quick:hover]:brightness-100" />
           <span className="absolute inset-0 bg-white/0 transition-colors duration-200 group-hover:bg-white/[0.05] group-has-[.quick:hover]:bg-white/0" />
-          <span className="absolute inset-0 bg-[linear-gradient(180deg,rgba(11,12,13,0)_30%,rgba(11,12,13,.62)_60%,rgba(11,12,13,.92)_100%)]" />
+          {saved && <SavedMark tip={saved} className="mb-14 size-12" check={26} />}
+          <span className="pointer-events-none absolute inset-0 bg-[linear-gradient(180deg,rgba(11,12,13,0)_30%,rgba(11,12,13,.62)_60%,rgba(11,12,13,.92)_100%)]" />
           {duration ? <span className="absolute top-4 right-4 rounded-[6px] bg-[#0b0c0d]/60 px-1.5 text-[11.5px] leading-[19px] font-medium text-white tabular-nums backdrop-blur-sm">{fmtClock(duration)}</span> : null}
-          <span className="absolute inset-x-0 bottom-0 block p-4 pr-[76px]">
+          <span className={`absolute inset-x-0 bottom-0 block p-4 ${saved ? '' : 'pr-[76px]'}`}>
             <span className="font-display line-clamp-2 block text-[20px] leading-[23px] font-semibold text-pretty text-white [text-shadow:0_1px_3px_rgba(0,0,0,.5)]" data-testid="candidate-title" title={full}>
               {bind(title)}
             </span>
@@ -356,7 +367,7 @@ export const CandidateCard = memo(function CandidateCard({ candidate, thumbs, jo
             )}
           </span>
         </button>
-        <QuickAction candidate={candidate} onQuick={onQuick} asks={asks} variant="lead" />
+        {quickable(candidate) && <QuickAction candidate={candidate} onQuick={onQuick} asks={asks} variant="lead" />}
       </div>
     );
   if (tile) {
@@ -365,19 +376,20 @@ export const CandidateCard = memo(function CandidateCard({ candidate, thumbs, jo
         <button type="button" onClick={() => onOpen(candidate, job?.id)} title={openTip} className={`row-main w-full rounded-[12px] text-left outline-offset-2 outline-text focus-visible:outline-2 block`}>
           <span className={`relative block aspect-video overflow-hidden rounded-[12px] w-full bg-[linear-gradient(135deg,#202326,#17191c)]`}>
             {thumbs && candidate.thumb ? (
-              <img src={candidate.thumb} alt="" data-testid="thumb" draggable={false} className={`size-full object-cover transition-[transform,filter] duration-500 ease-out group-hover:scale-[1.045] ${candidate.archived ? 'brightness-[.72] saturate-[.75]' : ''}`} />
+              <img src={candidate.thumb} alt="" data-testid="thumb" draggable={false} className={`size-full object-cover transition-[transform,filter] duration-500 ease-out group-hover:scale-[1.045]`} />
             ) : (
               <span className={`flex size-full items-center justify-center ${candidate.info?.drm ? 'bg-[repeating-linear-gradient(135deg,rgba(255,255,255,.035)_0_6px,transparent_6px_12px)]' : ''} ${candidate.live ? 'text-live' : 'text-dim'}`}>
                 {candidate.info?.drm ? <IconLock size={20} /> : candidate.live ? <IconRadio size={20} className="pulse" /> : candidate.kind === 'post' ? <IconImages size={20} /> : <IconFilm size={20} />}
               </span>
             )}
+            {saved && <SavedMark tip={saved} className="size-9" check={20} />}
             <span className="pointer-events-none absolute inset-0 rounded-[12px] ring-1 ring-white/[0.08] ring-inset transition-shadow group-hover:ring-white/20" />
             {(duration || files > 1) && (
               <span className="absolute right-2 bottom-2 rounded-[5px] bg-[#0b0c0d]/60 px-1 text-[10.5px] leading-[15px] font-medium text-white tabular-nums backdrop-blur-sm">{duration ? fmtClock(duration) : <FileCount n={files} />}</span>
             )}
           </span>
           <span className="mt-2 block">
-            <span className={`line-clamp-2 block text-[12.5px] leading-[16px] font-medium text-pretty ${candidate.archived || (candidate.info?.drm && !job) ? 'text-fg2' : 'text-text'}`} data-testid="candidate-title" title={full}>
+            <span className={`line-clamp-2 block text-[12.5px] leading-[16px] font-medium text-pretty ${candidate.info?.drm && !job ? 'text-fg2' : 'text-text'}`} data-testid="candidate-title" title={full}>
               {bind(title)}
             </span>
             {meta && <span className="mt-1 flex h-[18px] items-center gap-1.5 text-[11.5px] text-mute">{meta}</span>}
@@ -390,14 +402,14 @@ export const CandidateCard = memo(function CandidateCard({ candidate, thumbs, jo
   return (
     <MediaRow
       attrs={attrs}
-      tile={<MediaTile kind={candidate.kind} live={candidate.live} thumb={thumbs ? candidate.thumb : undefined} muted={!!candidate.archived} corner={duration ? fmtClock(duration) : files > 1 ? <FileCount n={files} /> : undefined} />}
+      tile={<MediaTile kind={candidate.kind} live={candidate.live} thumb={thumbs ? candidate.thumb : undefined} saved={saved} corner={duration ? fmtClock(duration) : files > 1 ? <FileCount n={files} /> : undefined} />}
       title={title}
       titleTip={full}
       titleTestId="candidate-title"
       meta={meta}
       onOpen={() => onOpen(candidate, job?.id)}
       openTip={openTip}
-      dim={!!candidate.archived || (!!candidate.info?.drm && !job)}
+      dim={!!candidate.info?.drm && !job}
       action={<CardAction candidate={candidate} job={job} />}
       overlay={!job && quickable(candidate) ? <QuickAction candidate={candidate} onQuick={onQuick} asks={asks} /> : job && candidate.live && !job.queued ? <StopAction job={job} /> : undefined}
       inset
@@ -481,7 +493,7 @@ function Destination({ label, name, folder }: { label: string; name: string; fol
   );
 }
 
-/** "Downloads/Reddit/wanderer/EarthPorn/2026-10-21/name" as a destination: the folders on the label line, the name below. */
+/** "Downloads/Reddit/wanderer/EarthPorn/name" as a destination: the folders on the label line, the name below. */
 function splitPath(path: string): { folders: string; name: string } {
   const cut = path.lastIndexOf('/');
   return { folders: cut >= 0 ? path.slice(0, cut).split('/').join(' / ') : '', name: path.slice(cut + 1) };
@@ -608,7 +620,7 @@ export function QualitySheet({ candidate, thumbs, onClose, onStarted, onMissing 
         className="sheet-in outline-none absolute inset-x-0 bottom-0 z-20 flex max-h-[528px] flex-col rounded-t-[18px] border-t border-white/[0.09] bg-panel px-3.5 pt-3.5 pb-3.5 shadow-[0_-20px_50px_rgba(0,0,0,.6)]"
       >
         <div className="mb-3 flex items-start gap-3">
-          <MediaTile kind={candidate.kind} live={candidate.live} locked={!!candidate.info?.drm && !candidate.archived} thumb={thumbs ? candidate.thumb : undefined} muted={!!candidate.archived} className="h-[50px] w-[88px]" corner={duration ? fmtClock(duration) : (candidate.post?.assets.length ?? 0) > 1 ? <FileCount n={candidate.post!.assets.length} /> : undefined} />
+          <MediaTile kind={candidate.kind} live={candidate.live} locked={!!candidate.info?.drm && !candidate.archived} thumb={thumbs ? candidate.thumb : undefined} saved={savedTip(candidate)} className="h-[50px] w-[88px]" corner={duration ? fmtClock(duration) : (candidate.post?.assets.length ?? 0) > 1 ? <FileCount n={candidate.post!.assets.length} /> : undefined} />
           <div className="min-w-0 flex-1 pt-0.5">
             <div className={`font-display ${post ? 'line-clamp-3 text-pretty' : 'line-clamp-2 text-balance'} text-[18px] leading-[22px] font-semibold`} title={fullTitle}>{bind(title)}</div>
             <div className="mt-1.5 flex h-[18px] items-center gap-1.5 text-[11.5px] text-mute">

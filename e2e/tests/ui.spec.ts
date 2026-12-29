@@ -76,7 +76,9 @@ test('settings limit concurrent downloads and extra clicks queue up', async ({ m
   // Each finished download moves from the list to History.
   await expect(popup.getByTestId('archive-entry')).toHaveCount(3, { timeout: 60_000 });
   await expect(jobs).toHaveCount(0);
-  await expect(popup.getByText('Nothing downloading')).toBeVisible();
+  // The pages are still open, so Downloads lists their media as downloaded.
+  await expect(popup.getByRole('heading', { name: 'Downloaded from your open tabs' })).toBeVisible();
+  await expect(popup.getByTestId('downloaded')).toHaveCount(3);
 
   const { maxActive, queued } = await observed(popup);
   expect(maxActive).toBe(1);

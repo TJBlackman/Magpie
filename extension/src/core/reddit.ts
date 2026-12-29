@@ -267,6 +267,15 @@ export function redditAssets(raw: RedditRaw): RedditPost {
   return post;
 }
 
+/**
+ * True when a post gets a row. A link or text post has nothing on Reddit to
+ * save, so it gets none. A media post whose files were not found keeps its
+ * row, which says so.
+ */
+export function listed(post: RedditPost): boolean {
+  return post.assets.length > 0 || HOSTED.has(post.type);
+}
+
 /** One path segment the downloads API accepts anywhere (see cleanSegment). */
 function segment(name: string, fallback: string, max = 120): string {
   return cleanSegment(name, fallback, max);
@@ -289,15 +298,15 @@ function subredditFolder(post: RedditPost): string {
 
 /** The folder a post's files go in, relative to the downloads folder. */
 export function postFolder(post: RedditPost): string {
-  return ['Reddit', segment(post.author, 'unknown user'), subredditFolder(post), post.created.slice(0, 10) || 'undated'].join('/');
+  return ['Reddit', segment(post.author, 'unknown user'), subredditFolder(post)].join('/');
 }
 
 /**
  * Where each asset is saved, relative to the downloads folder:
- *   Reddit/<username>/<subreddit>/<date>/<title>.<ext>          one file
- *   Reddit/<username>/<subreddit>/<date>/<title>/01.<ext>       two or more
- * The date is the post's, in UTC. Every level is always there, so a post the
- * page says less about does not end up a folder higher than the rest.
+ *   Reddit/<username>/<subreddit>/<title>.<ext>          one file
+ *   Reddit/<username>/<subreddit>/<title>/01.<ext>       two or more
+ * Every level is always there, so a post the page says less about does not end
+ * up a folder higher than the rest. The post's date is in its sidecar.
  */
 export function assetPaths(post: RedditPost, withId = false): string[] {
   const dir = `${postFolder(post)}/${postName(post, withId)}`;

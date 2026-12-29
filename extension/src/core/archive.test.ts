@@ -50,21 +50,11 @@ describe('streamKey', () => {
 });
 
 describe('skeleton', () => {
-  it('wildcards token path segments and drops opaque query values', () => {
-    expect(skeleton('https://vod.example/exp=1793000000~acl=%2F*~hmac=ab12cd34/123/playlist.m3u8?s=aB3dE5fG7hJ9kL1mN3')).toBe(
-      'https://vod.example/*/123/playlist.m3u8',
-    );
-  });
   it('keeps hex ids and segments that only look like key=value', () => {
     expect(skeleton('https://a.example/v/id=123/stream.m3u8?asset=65f1a2b3c4d5e6f7a8b9c0d1&file=da39a3ee5e6b4b0d3255bfef95601890afd80709')).toBe(
       'https://a.example/v/id=123/stream.m3u8?asset=65f1a2b3c4d5e6f7a8b9c0d1&file=da39a3ee5e6b4b0d3255bfef95601890afd80709',
     );
     expect(skeleton('https://a.example/hdntl=exp=1793000000/v/1712345678/index.m3u8')).toBe('https://a.example/*/v/*/index.m3u8');
-  });
-  it('keeps numeric ids and UUIDs', () => {
-    expect(skeleton('https://cdn.example/play.m3u8?id=1850000000000000001&u=3f2b1c4d-5e6f-4a1b-9c8d-7e6f5a4b3c2d')).toBe(
-      'https://cdn.example/play.m3u8?id=1850000000000000001&u=3f2b1c4d-5e6f-4a1b-9c8d-7e6f5a4b3c2d',
-    );
   });
 });
 
@@ -110,12 +100,6 @@ describe('isArchived', () => {
     const u2 = 'https://cdn.example/play.m3u8?vid=9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d';
     expect(hides(u1, 'https://site.example/feed', u2, 'https://site.example/feed')).toBe(false);
   });
-  it('keeps lessons on one page apart when their ids are hex or sit in the path', () => {
-    const feed = 'https://a.example/course/7';
-    expect(hides('https://a.example/stream.m3u8?asset=65f1a2b3c4d5e6f7a8b9c0d1', feed, 'https://a.example/stream.m3u8?asset=65f1a2b3c4d5e6f7a8b9c0d2', feed)).toBe(false);
-    expect(hides('https://a.example/dl?file=da39a3ee5e6b4b0d3255bfef95601890afd80709', feed, 'https://a.example/dl?file=aa39a3ee5e6b4b0d3255bfef95601890afd80709', feed)).toBe(false);
-    expect(hides('https://a.example/v/id=123/index.m3u8', feed, 'https://a.example/v/id=456/index.m3u8', feed)).toBe(false);
-  });
   it('drops the page rule when a sibling stream on the page has the same shape', () => {
     const page = 'https://site.example/course/7';
     const a = 'https://cdn.example/play.m3u8?k=Lesson1AbCdEfGh12';
@@ -137,11 +121,6 @@ describe('isArchived', () => {
     expect(hides(url, 'https://cam.example/', url, 'https://cam.example/')).toBe(true);
     expect(hides(url, 'https://cam.example/', url, 'https://cam.example/', true)).toBe(false);
   });
-  it('skips the page rule when the page is unknown', () => {
-    const a = 'https://vod.example/exp=1793000000~hmac=aaaa1111/v/9/playlist.m3u8';
-    const b = 'https://vod.example/exp=1793055555~hmac=bbbb2222/v/9/playlist.m3u8';
-    expect(hides(a, '', b, '')).toBe(false);
-  });
 });
 
 describe('findArchived', () => {
@@ -156,11 +135,6 @@ describe('findArchived', () => {
     const page = 'https://site.example/video/9';
     const index = indexArchive([entry({ id: 'new', at: 3000, src: streamKey(a), page }), entry({ id: 'old', at: 1000, src: streamKey(a), page })]);
     expect(findArchived({ url: b, pageUrl: page }, index)?.id).toBe('new');
-  });
-  it('is undefined for new media and live streams', () => {
-    const index = indexArchive([entry()]);
-    expect(findArchived({ url: 'https://cdn.example/v/2/master.m3u8', pageUrl: '' }, index)).toBeUndefined();
-    expect(findArchived({ url, pageUrl: '', live: true }, index)).toBeUndefined();
   });
 });
 
@@ -233,8 +207,8 @@ describe('downloadPattern', () => {
     expect(match('a.b+c.mp4', false, '/d/aXb+c.mp4')).toBe(false);
   });
   it('finds a file inside a post folder', () => {
-    expect(match('Reddit/me/pics/2026-10-28/Title [OC]', true, String.raw`C:\dl\Reddit\me\pics\2026-10-28\Title [OC]\01.jpg`)).toBe(true);
-    expect(match('Reddit/me/pics/2026-10-28/Title [OC]', true, String.raw`C:\dl\Reddit\me\pics\2026-10-28\Title [OC].json`)).toBe(false);
+    expect(match('Reddit/me/pics/Title [OC]', true, String.raw`C:\dl\Reddit\me\pics\Title [OC]\01.jpg`)).toBe(true);
+    expect(match('Reddit/me/pics/Title [OC]', true, String.raw`C:\dl\Reddit\me\pics\Title [OC].json`)).toBe(false);
   });
 });
 

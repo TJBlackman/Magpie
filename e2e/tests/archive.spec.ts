@@ -31,13 +31,12 @@ test('a finished download moves to history and its media is marked as downloaded
   await expect(entry).toContainText('0:20');
   await expect(popup.getByTestId('job')).toHaveCount(0);
 
-  // Already downloaded: still listed, gray, with when and as what. The sheet says so before a second copy.
+  // Already downloaded: still listed, with a check mark that says when and as what. The sheet says so before a second copy.
   await view(popup, 'This page');
   const row = candidate(popup, '/media/hls-ts/index.m3u8');
   await expect(row).toHaveAttribute('data-state', 'archived');
   const badge = row.getByTestId('archived-badge');
-  await expect(badge).toHaveText('Saved');
-  await expect(row).toContainText(/just now|\dm ago/i);
+  await expect(badge).toBeVisible();
   await expect(badge).toHaveAttribute('title', /^Downloaded .+ as Harbor at Dusk\.mp4$/);
   const sheet = await openCandidate(popup, '/media/hls-ts/index.m3u8');
   await expect(sheet.getByTestId('archived-note')).toContainText('Harbor at Dusk.mp4');
@@ -45,17 +44,16 @@ test('a finished download moves to history and its media is marked as downloaded
   await popup.keyboard.press('Escape');
   await expect(sheet).toHaveCount(0);
 
-  // Hidden on request, and the next popup keeps that choice.
-  await popup.getByRole('switch', { name: 'Downloaded' }).click();
-  await expect(row).toHaveCount(0);
-  // The popup for that tab says so instead of "Nothing detected yet".
+  // Downloads lists what the page has that is already saved, with the same check mark, and opens the same sheet.
   const forTab = await magpie.popupFor(page);
-  await expect(forTab.getByText('Everything here is already downloaded')).toBeVisible({ timeout: 15_000 });
-  await expect(forTab.getByTestId('archive-entry')).toHaveCount(1);
-  await forTab.getByRole('switch', { name: 'Downloaded', checked: false }).click();
-  await expect(candidate(forTab, '/media/hls-ts/index.m3u8')).toHaveAttribute('data-state', 'archived');
-  await expect(popup.getByRole('switch', { name: 'Downloaded', checked: true })).toBeVisible();
-  await expect(row).toBeVisible();
+  await view(forTab, 'Downloads');
+  await expect(forTab.getByRole('heading', { name: 'Downloaded from this page' })).toBeVisible({ timeout: 15_000 });
+  const again = forTab.getByTestId('downloaded');
+  await expect(again).toHaveCount(1);
+  await expect(again.getByTestId('archived-badge')).toHaveAttribute('title', /as Harbor at Dusk\.mp4$/);
+  await again.getByRole('button').first().click();
+  await expect(forTab.getByTestId('sheet').getByTestId('archived-note')).toContainText('Harbor at Dusk.mp4');
+  await forTab.close();
 
   // The row's More menu opens the page in a new tab.
   await view(popup, 'History');
@@ -73,6 +71,24 @@ test('a finished download moves to history and its media is marked as downloaded
   await view(popup, 'This page');
   await expect(row.first()).toBeVisible();
   await expect(row.first().getByTestId('archived-badge')).toHaveCount(0);
+  await expect(popup.getByTestId('downloaded')).toHaveCount(0);
+});
+
+test('media keeps its place on the page once it is downloaded', async ({ magpie }) => {
+  const page = await magpie.context.newPage();
+  await playAndWait(page, '/hls-ts.html');
+  await page.evaluate(() => fetch('/media/hls-byterange/index.m3u8').then((r) => r.text()));
+  const popup = await magpie.popupFor(page);
+  const urls = () => popup.getByTestId('candidate').evaluateAll((els) => els.map((e) => e.getAttribute('data-url')));
+  await expect.poll(async () => (await urls()).length, { timeout: 15_000 }).toBe(2);
+  const before = await urls();
+  // The one on top: downloaded media used to move into a section below the rest.
+  await download(popup, new URL(before[0]!).pathname);
+  await view(popup, 'This page');
+  await expect(popup.getByTestId('candidate').first()).toHaveAttribute('data-state', 'archived');
+  expect(await urls()).toEqual(before);
+  await expect(popup.getByTestId('candidate').first().getByTestId('archived-badge')).toBeVisible();
+  await expect(popup.getByTestId('candidate').last().getByTestId('archived-badge')).toHaveCount(0);
 });
 
 test('history size keeps the newest entries, and 0 turns history off', async ({ magpie }) => {

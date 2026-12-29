@@ -1,13 +1,13 @@
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ComponentProps, type ReactNode } from 'react';
 import { browser } from 'wxt/browser';
 import { api, openPage, useArchive, useCandidates, useJobs, useSettings, useUpdate } from '../../src/ui/api';
-import { Button, ConfirmButton, DownloadedToggle, Empty, IconButton, LayoutToggle, RowList, Section, TextButton, Toast, UpdateBanner } from '../../src/ui/components';
+import { Button, ConfirmButton, Empty, IconButton, LayoutToggle, RowList, Section, TextButton, Toast, UpdateBanner } from '../../src/ui/components';
 import { CandidateCard, leads, QualitySheet, type CardJob } from '../../src/ui/candidates';
 import { GroupRow, JobRow } from '../../src/ui/jobs';
 import { HistoryList } from '../../src/ui/history';
 import { SettingsPanel, Stepper } from '../../src/ui/settings';
 import { MAX_CONCURRENT_LIMIT } from '../../src/core/settings';
-import { IconCheck, IconDownload, IconError, IconRedo, IconSearch, IconSettings, IconVideo, IconX, Logo } from '../../src/ui/icons';
+import { IconDownload, IconError, IconRedo, IconSearch, IconSettings, IconVideo, IconX, Logo } from '../../src/ui/icons';
 import { fmtClock, hostOf, jobProgress, shortUrl } from '../../src/ui/format';
 import type { Candidate, Job } from '../../src/core/types';
 import { SITE_URL } from '../../src/core/update';
@@ -43,20 +43,6 @@ async function resolveScope(): Promise<Scope> {
 }
 
 /** "Show the 9 found on this page": the way from an empty tab to the media found. */
-type Run = { lead?: Candidate; items: Candidate[]; archived?: boolean };
-
-/** A tab's media in runs: the lead card on its own, then rows that share one surface, with a new run where downloaded media start. */
-function listRuns(list: Candidate[], lead: boolean, firstArchived?: string): Run[] {
-  const out: Run[] = [];
-  list.forEach((c, i) => {
-    if (i === 0 && lead) return void out.push({ lead: c, items: [] });
-    const last = out[out.length - 1];
-    if (!last || last.lead || c.id === firstArchived) out.push({ items: [c], archived: c.id === firstArchived });
-    else last.items.push(c);
-  });
-  return out;
-}
-
 function foundLabel(n: number): string {
   return n === 1 ? 'Show the one found on this page' : `Show the ${n} found on this page`;
 }
@@ -115,6 +101,27 @@ function Panel({ shown, children }: { shown: boolean; children: ReactNode }) {
   );
 }
 
+type CardProps = ComponentProps<typeof CandidateCard>;
+
+/** Media as cards, two to a line, or as the rows of the compact list. */
+function CardList({ list, compact, card }: { list: Candidate[]; compact: boolean; card: (c: Candidate) => CardProps }) {
+  const cards = list.map((c) => <CandidateCard key={c.id} {...card(c)} tile={!compact} compact={compact} />);
+  return compact ? <RowList>{cards}</RowList> : <div className="grid grid-cols-2 gap-x-2.5 gap-y-4 pt-1">{cards}</div>;
+}
+
+/** One page's media: the first in a wide card of its own when it can lead (see leads), the rest below. */
+function PageList({ list, lead, compact, card }: { list: Candidate[]; lead: boolean; compact: boolean; card: (c: Candidate) => CardProps }) {
+  const first = card(list[0]!);
+  const hero = lead && !compact && leads(first.candidate, first.thumbs, first.job);
+  const rest = hero ? list.slice(1) : list;
+  return (
+    <>
+      {hero && <CandidateCard key={first.candidate.id} {...first} hero />}
+      {rest.length > 0 && <CardList list={rest} compact={compact} card={card} />}
+    </>
+  );
+}
+
 /** A card's job, if it has one: the job, or for a post the files of it, as one fraction. */
 function cardJobs(active: Job[]): Map<string, CardJob> {
   const groups = new Map<string, Job[]>();
@@ -145,17 +152,10 @@ export function Popup() {
   }, []);
   const [candidates, refreshCandidates] = useCandidates(scope?.tabId, scope !== null);
   const [settings, saveSettings] = useSettings();
-  // Media already in history stays on the list, gray with when it was downloaded, unless the user hides it. The choice is kept.
-  const showDownloaded = !(settings?.hideDownloaded ?? false);
-  const toggleDownloaded = () => settings && void saveSettings({ ...settings, hideDownloaded: showDownloaded });
   // Derived lists are memoized: the popup re-renders with every progress event while something downloads.
-  const fresh = useMemo(() => candidates.filter((c) => !c.archived), [candidates]);
-  const downloaded = candidates.length - fresh.length;
-  const shown = useMemo(() => {
-    const rank = (c: Candidate) => (c.archived ? 2 : c.info?.drm ? 1 : 0);
-    return [...(showDownloaded ? candidates : fresh)].sort((a, b) => rank(a) - rank(b));
-  }, [showDownloaded, candidates, fresh]);
-  const firstArchived = shown.find((c) => c.archived)?.id;
+  // Media already in history keeps its place among the rest, with a check mark over its frame. Only protected media goes last.
+  const shown = useMemo(() => [...candidates].sort((a, b) => Number(!!a.info?.drm) - Number(!!b.info?.drm)), [candidates]);
+  const downloaded = useMemo(() => shown.filter((c) => c.archived), [shown]);
 
   const jobs = useJobs();
   const active = jobs.filter((j) => j.state !== 'error');
@@ -168,6 +168,8 @@ export function Popup() {
   const waiting = active.filter((j) => !runs(j) && !j.live);
   // Candidates with a job waiting or running: the card on This page steps back and shows the progress. A post's files point back at the post's card.
   const byCard = useMemo(() => cardJobs(active), [active]);
+  // What the page has that is already saved is listed on Downloads too. One being downloaded again is listed there as that download.
+  const saved = downloaded.filter((c) => !byCard.has(c.id));
   // The files of one post are one row on Downloads; the others stay rows of their own.
   const rowsOf = (list: Job[]) => {
     const out: ({ group: string; jobs: Job[]; job?: undefined } | { group?: undefined; job: Job })[] = [];
@@ -356,7 +358,7 @@ export function Popup() {
       {update.latest && !update.dismissed && <UpdateBanner version={update.latest} onGet={() => openPage(SITE_URL)} onDismiss={update.dismiss} />}
 
       <div role="tablist" className={`mx-3.5 mb-1 flex shrink-0 gap-0.5 rounded-xl bg-[#17191c] p-[3px] ring-1 ring-white/[0.05] ring-inset`}>
-        {tab('page', all ? 'All tabs' : 'This page', <Pill n={candidates.length} />, downloaded ? `${fresh.length} new, ${downloaded} already downloaded` : undefined)}
+        {tab('page', all ? 'All tabs' : 'This page', <Pill n={candidates.length} />, downloaded.length ? `${candidates.length - downloaded.length} new, ${downloaded.length} already downloaded` : undefined)}
         {tab(
           'jobs',
           'Downloads',
@@ -368,42 +370,31 @@ export function Popup() {
 
       <Panel shown={view === 'page'}>
         {shown.length === 0 ? (
-          downloaded ? (
-            <>
-              <div className="mt-2">
-                <DownloadedToggle count={downloaded} shown={showDownloaded} onToggle={toggleDownloaded} />
-              </div>
-              <Empty icon={<IconCheck size={24} />} title="Everything here is already downloaded">
-                Show it to download it again.
-              </Empty>
-            </>
-          ) : (
-            <Empty
-              icon={<IconVideo size={24} />}
-              title="Nothing detected yet"
-              below={
-                scope && (
-                  <div className="flex items-center gap-2 text-[11.5px] text-dim">
-                    <span className="relative flex size-2">
-                      <span className="ping absolute inline-flex size-full rounded-full bg-shine/70" />
-                      <span className="relative inline-flex size-2 rounded-full bg-shine" />
-                    </span>
-                    {scope.all ? 'Listening on every tab' : `Listening on ${hostOf(scope.url)}`}
-                  </div>
-                )
-              }
-              action={
-                scope && !scope.all ? (
-                  <Button tone="accent" size="md" onClick={() => void browser.tabs.reload(scope.tabId)} title="Reload the page, then press play">
-                    <IconRedo size={14} />
-                    Reload page
-                  </Button>
-                ) : undefined
-              }
-            >
-              Press play on a video and the stream shows up here. Already playing? Reload the page.
-            </Empty>
-          )
+          <Empty
+            icon={<IconVideo size={24} />}
+            title="Nothing detected yet"
+            below={
+              scope && (
+                <div className="flex items-center gap-2 text-[11.5px] text-dim">
+                  <span className="relative flex size-2">
+                    <span className="ping absolute inline-flex size-full rounded-full bg-shine/70" />
+                    <span className="relative inline-flex size-2 rounded-full bg-shine" />
+                  </span>
+                  {scope.all ? 'Listening on every tab' : `Listening on ${hostOf(scope.url)}`}
+                </div>
+              )
+            }
+            action={
+              scope && !scope.all ? (
+                <Button tone="accent" size="md" onClick={() => void browser.tabs.reload(scope.tabId)} title="Reload the page, then press play">
+                  <IconRedo size={14} />
+                  Reload page
+                </Button>
+              ) : undefined
+            }
+          >
+            Press play on a video and the stream shows up here. Already playing? Reload the page.
+          </Empty>
         ) : (
           <div className="mt-2 flex flex-col gap-2">
             {groups.map((g, gi) => (
@@ -417,39 +408,9 @@ export function Popup() {
                     <span className="-ml-1 shrink-0 text-[12px] text-dim tabular-nums">{`· ${g.list.length}`}</span>
                   </div>
                 )}
-                {listRuns(g.list, !compact && !scope?.all && gi === 0 && leads(g.list[0]!, thumbs, byCard.get(g.list[0]!.id)), firstArchived).map((run) =>
-                  run.lead ? (
-                    <CandidateCard key={run.lead.id} candidate={run.lead} thumbs={thumbs} onOpen={openCard} onQuick={quickStart} autoBest={autoBest} hero />
-                  ) : (
-                    <Fragment key={run.items[0]!.id}>
-                      {run.archived && (
-                        <div className="mt-3 -mb-1.5">
-                          <DownloadedToggle count={downloaded} shown={showDownloaded} onToggle={toggleDownloaded} />
-                        </div>
-                      )}
-                      {compact ? (
-                        <RowList>
-                          {run.items.map((c) => (
-                            <CandidateCard key={c.id} candidate={c} thumbs={thumbs} job={byCard.get(c.id)} onOpen={openCard} onQuick={quickStart} autoBest={autoBest} compact />
-                          ))}
-                        </RowList>
-                      ) : (
-                        <div className="grid grid-cols-2 gap-x-2.5 gap-y-4 pt-1">
-                          {run.items.map((c) => (
-                            <CandidateCard key={c.id} candidate={c} thumbs={thumbs} job={byCard.get(c.id)} onOpen={openCard} onQuick={quickStart} autoBest={autoBest} tile />
-                          ))}
-                        </div>
-                      )}
-                    </Fragment>
-                  ),
-                )}
+                <PageList list={g.list} lead={!scope?.all && gi === 0} compact={compact} card={(c) => ({ candidate: c, thumbs, job: byCard.get(c.id), onOpen: openCard, onQuick: quickStart, autoBest })} />
               </div>
             ))}
-            {!showDownloaded && downloaded > 0 && (
-              <div className="mt-3 mb-0.5">
-                <DownloadedToggle count={downloaded} shown={showDownloaded} onToggle={toggleDownloaded} />
-              </div>
-            )}
             {scope && !scope.all && (
               <div className="mt-5 flex justify-center">
                 <button type="button" onClick={() => void api.clearCandidates(scope.tabId).then(() => (refreshCandidates(), setToast({ text: 'List cleared', detail: 'Saved files and History stay' })))} title="Removes these from This page. Files you saved and History stay; playing a video lists it again." className="inline-flex h-8 items-center rounded-lg bg-[#2c2f33] px-3 text-[12.5px] font-medium text-text transition-colors hover:bg-[#363a3f] active:bg-[#2c2f33]">
@@ -462,13 +423,13 @@ export function Popup() {
       </Panel>
 
       <Panel shown={view === 'jobs'}>
-        {active.length === 0 && failed.length === 0 ? (
+        {active.length === 0 && failed.length === 0 && saved.length === 0 ? (
           <Empty icon={<IconDownload size={24} />} title="Nothing downloading" action={shown.length ? <Button tone="accent" size="md" onClick={() => setView('page')}>{foundLabel(shown.length)}</Button> : undefined}>
             Pick a video to download and its progress shows up here.
           </Empty>
         ) : (
           <>
-            {active.length === 0 && <p className="mt-3 px-0.5 text-[12px] text-mute">Nothing downloading</p>}
+            {active.length === 0 && saved.length === 0 && <p className="mt-3 px-0.5 text-[12px] text-mute">Nothing downloading</p>}
             {recordings.length > 0 && (
               <>
                 <Section title="Recording" count={recordings.length} />
@@ -582,6 +543,12 @@ export function Popup() {
                     ))}
                   </RowList>
                 )}
+              </>
+            )}
+            {saved.length > 0 && (
+              <>
+                <Section title={all ? 'Downloaded from your open tabs' : 'Downloaded from this page'} count={saved.length} />
+                <CardList list={saved} compact={compact} card={(c) => ({ candidate: c, thumbs, onOpen: openCard, onQuick: quickStart, autoBest, testId: 'downloaded' })} />
               </>
             )}
           </>

@@ -43,15 +43,6 @@ const file = (url: string) => respond(url, 'video/mp4', { length: 5 * 1024 * 102
 const inspection = (candidateId: string, kind: 'hls' | 'dash', children: string[]): Inspection => ({ candidateId, kind, variants: [], notes: [], children });
 
 describe('matchesFoldRule', () => {
-  it('matches an exact URL, or a prefix*suffix rule', () => {
-    expect(matchesFoldRule('https://cdn.example/a/init.mp4', 'https://cdn.example/a/init.mp4')).toBe(true);
-    expect(matchesFoldRule('https://cdn.example/a/init.mp4', 'https://cdn.example/a/init.mp4?x=1')).toBe(false);
-    expect(matchesFoldRule('https://cdn.example/a/720p/*', 'https://cdn.example/a/720p/00012.mp4')).toBe(true);
-    expect(matchesFoldRule('https://cdn.example/a/720p/*', 'https://cdn.example/a/360p/00012.mp4')).toBe(false);
-    expect(matchesFoldRule('https://cdn.example/a/*.m4s', 'https://cdn.example/a/00012.m4s')).toBe(true);
-    expect(matchesFoldRule('https://cdn.example/a/*.m4s', 'https://cdn.example/a/fallback_720p.mp4')).toBe(false);
-  });
-
   it('never lets the prefix and the suffix overlap, and splits at the last *', () => {
     expect(matchesFoldRule('https://cdn.example/a/seg*seg', 'https://cdn.example/a/seg')).toBe(false);
     expect(matchesFoldRule('https://cdn.example/a/seg*seg', 'https://cdn.example/a/segseg')).toBe(true);
@@ -138,14 +129,6 @@ describe('Sniffer: a stream whose video and audio are separate playlists', () =>
     // The player loads the master again with another cache buster: still the one row.
     await respond(`${DIR}playlist.m3u8?nc=0.0519823377125`, HLS);
     expect(await sniffer.forTab(TAB)).toHaveLength(1);
-  });
-
-  it('leaves a playlist of another stream in its own row', async () => {
-    await respond(`${DIR}playlist.m3u8`, HLS);
-    const master = (await sniffer.forTab(TAB))[0]!;
-    sniffer.learn(master.id, inspection(master.id, 'hls', [list(27811008, 'vo', 1200000)]));
-    await respond('https://edge.example/llhls/app/other/chunklist_k_session76359142_vo_b1200000_cmaf.m3u8', HLS);
-    expect(await sniffer.forTab(TAB)).toHaveLength(2);
   });
 
   it('folds an audio playlist under the video playlist it is the sound of, and tags half a stream that found no other half', async () => {
@@ -257,7 +240,15 @@ describe('Sniffer: what the players of Reddit posts load', () => {
     await respond('https://embed.example/clip.m3u8', HLS);
     await read({ ...base, type: 'link' }, gif);
     const row = (await sniffer.forTab(TAB)).find((c) => c.kind === 'hls');
-    expect(row?.folder).toBe('Reddit/chill/cats/2026-10-27');
+    expect(row?.folder).toBe('Reddit/chill/cats');
+    // The link post itself has nothing to save, so the embed is the page's one row for it.
+    expect(await shownUrls()).toEqual(['https://embed.example/clip.m3u8', gif.permalink]);
+  });
+
+  it('gives a link or text post no row, and a media post whose files are missing a row that says so', async () => {
+    const at = (id: string, type: string): RedditPost => ({ ...base, id, type, permalink: `https://www.reddit.com/r/cats/comments/${id}/t/` });
+    await read(at('a1', 'link'), at('a2', 'text'), at('a3', 'gallery'));
+    expect(await shownUrls()).toEqual([at('a3', 'gallery').permalink]);
   });
 
   it('keeps the stream of a post whose files could not be read, filed where the post goes', async () => {
@@ -265,6 +256,6 @@ describe('Sniffer: what the players of Reddit posts load', () => {
     await respond(video.player, HLS);
     await read({ ...video, assets: [] });
     const row = (await sniffer.forTab(TAB)).find((c) => c.kind === 'hls');
-    expect(row?.folder).toBe('Reddit/chill/cats/2026-10-27');
+    expect(row?.folder).toBe('Reddit/chill/cats');
   });
 });

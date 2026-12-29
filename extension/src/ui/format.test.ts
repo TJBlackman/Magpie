@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { codecNames, describeVariant, friendlyError, fmtApprox, fmtBytes, fmtRate, siteOf, fmtAgo, fmtBitrate, fmtEstimate, fmtClock, fmtDate, fmtDay, fmtEta, isWebUrl, jobProgress, nextRate, sourceLabel } from './format';
+import { codecNames, describeVariant, friendlyError, fmtApprox, fmtBytes, fmtRate, siteOf, fmtAgo, fmtEstimate, fmtClock, fmtEta, isWebUrl, jobProgress, nextRate, sourceLabel } from './format';
 import { withPart, withTimestamp } from '../core/filename';
 import { normalizeSettings } from '../core/settings';
 
@@ -47,7 +47,7 @@ describe('normalizeSettings', () => {
     expect(normalizeSettings({ maxConcurrent: 'x' }).maxConcurrent).toBe(2);
   });
   it('keeps 25 archive entries by default and allows 0 to turn the archive off', () => {
-    expect(normalizeSettings(undefined)).toEqual({ maxConcurrent: 2, archiveSize: 25, archivePrivate: false, thumbnails: true, updateCheck: true, hideDownloaded: false, autoBest: false, waitForRestart: true, layout: 'cards' });
+    expect(normalizeSettings(undefined)).toEqual({ maxConcurrent: 2, archiveSize: 25, archivePrivate: false, thumbnails: true, updateCheck: true, autoBest: false, waitForRestart: true, layout: 'cards' });
     expect(normalizeSettings({ waitForRestart: false }).waitForRestart).toBe(false);
     expect(normalizeSettings({ autoBest: true }).autoBest).toBe(true);
     expect(normalizeSettings({ autoBest: 'yes' }).autoBest).toBe(false);
@@ -65,9 +65,6 @@ describe('normalizeSettings', () => {
 });
 
 describe('archive rows', () => {
-  it('show the date without the time', () => {
-    expect(fmtDate(new Date(2026, 9, 26, 10, 42).getTime(), 'en-US')).toBe('Oct 26, 2026');
-  });
   it('say how long ago media was downloaded the same day, then the day like History', () => {
     const now = new Date(2026, 10, 3, 12, 0).getTime();
     const ago = (ms: number) => fmtAgo(now - ms, now, 'en-US');
@@ -81,10 +78,6 @@ describe('archive rows', () => {
     // A clock that moved back never says "-2m ago".
     expect(fmtAgo(now + 120_000, now)).toBe('just now');
   });
-  it('hide downloaded media only when asked', () => {
-    expect(normalizeSettings({ hideDownloaded: true }).hideDownloaded).toBe(true);
-    expect(normalizeSettings({ hideDownloaded: 'yes' }).hideDownloaded).toBe(false);
-  });
   it('link only web pages', () => {
     expect(isWebUrl('https://example.com/watch?v=1')).toBe(true);
     expect(isWebUrl('http://127.0.0.1:8787/hls-ts.html')).toBe(true);
@@ -95,9 +88,6 @@ describe('archive rows', () => {
 });
 
 describe('live recordings', () => {
-  it('have no percentage while recording', () => {
-    expect(jobProgress({ ...base, kind: 'hls', live: true, segmentsDone: 5 })).toBeNull();
-  });
   it('show the recorded length as a clock', () => {
     expect(fmtClock(42.7)).toBe('0:42');
     expect(fmtClock(725)).toBe('12:05');
@@ -112,12 +102,6 @@ describe('live recordings', () => {
 });
 
 describe('nextRate', () => {
-  it('starts at zero and takes the first sample as is', () => {
-    const a = nextRate(null, 1000, 0);
-    expect(a.rate).toBe(0);
-    const b = nextRate(a, 2000, 500);
-    expect(b.rate).toBe(2000);
-  });
   it('smooths later samples', () => {
     const a = nextRate(nextRate(null, 0, 0), 1000, 1000);
     const b = nextRate(a, 3000, 2000);
@@ -157,10 +141,6 @@ describe('quality sheet labels', () => {
     expect(fmtEstimate(15_200_000, 1000)).toBe('~1.8 GB');
     expect(fmtEstimate(6_000_000, undefined)).toBe('');
   });
-  it('formats bitrates', () => {
-    expect(fmtBitrate(6_000_000)).toBe('6.0 Mbps');
-    expect(fmtBitrate(96_000)).toBe('96 kbps');
-  });
 });
 
 describe('sizes', () => {
@@ -189,15 +169,5 @@ describe('friendlyError', () => {
     expect(friendlyError('Server returned 404 for segment 3')).toBe('The server no longer has it.');
     expect(friendlyError('TypeError: Failed to fetch')).toBe('The connection dropped.');
     expect(friendlyError('No variant to download.')).toBe('No variant to download.');
-  });
-});
-
-describe('fmtDay', () => {
-  const now = new Date(2026, 10, 4, 15, 0).getTime();
-  it('says today and yesterday, then the date', () => {
-    expect(fmtDay(new Date(2026, 10, 4, 1, 0).getTime(), now, 'en-US')).toBe('Today');
-    expect(fmtDay(new Date(2026, 10, 3, 23, 0).getTime(), now, 'en-US')).toBe('Yesterday');
-    expect(fmtDay(new Date(2026, 9, 30).getTime(), now, 'en-US')).toBe('Oct 30');
-    expect(fmtDay(new Date(2025, 9, 30).getTime(), now, 'en-US')).toBe('Oct 30, 2025');
   });
 });

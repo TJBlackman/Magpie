@@ -1,6 +1,6 @@
 import { browser } from 'wxt/browser';
 import { candidateId, detect, manifestUrl, matchesFoldRule, sameRendition, sameStream } from '../core/detect';
-import { mediaId, postFolder, postIdOf } from '../core/reddit';
+import { listed, mediaId, postFolder, postIdOf } from '../core/reddit';
 import type { Candidate, Envelope, Inspection, MediaInfo, MediaKind } from '../core/types';
 import { pageTitleFor } from './pagetitle';
 
@@ -140,7 +140,8 @@ export class Sniffer {
    * listed keeps its row (and its id); a sniffed stream the post's player
    * loaded folds under it. On a post's own page, a stream that is not the
    * post's (an embed from another site) keeps its row and is saved in the
-   * post's folder. Posts no longer on the page stay, like any sighting.
+   * post's folder. A link or text post gets no row, only that folder. Posts
+   * no longer on the page stay, like any sighting.
    */
   async setPosts(tabId: number, posts: Candidate[]): Promise<void> {
     await this.restored;
@@ -156,15 +157,15 @@ export class Sniffer {
         known.children = p.children;
         known.seenAt = p.seenAt;
         if (p.thumb) known.thumb = p.thumb;
-      } else {
+      } else if (p.post && listed(p.post)) {
         tabMap.set(p.id, p);
         this.remember(tabId, p.url, p.id);
         changed = true;
       }
-      const row = tabMap.get(p.id)!;
+      const row = tabMap.get(p.id);
       for (const other of tabMap.values()) {
         if (other.parentId || other.kind === 'post') continue;
-        if (folds(row, other)) {
+        if (row && folds(row, other)) {
           other.parentId = row.id;
           changed = true;
         } else if (p.post && postIdOf(other.pageUrl) === p.post.id && other.folder !== postFolder(p.post)) {

@@ -250,8 +250,8 @@ export default defineBackground(() => {
 
   /**
    * True when a post was already saved under this name, or is being saved now:
-   * the same person can use one title twice in a day, and two galleries must
-   * not share a folder. Such a post gets its id behind its title.
+   * the same person can use one title twice in a subreddit, and two galleries
+   * must not share a folder. Such a post gets its id behind its title.
    */
   async function nameTaken(paths: string[]): Promise<boolean> {
     const file = sidecarPath(paths);

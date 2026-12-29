@@ -77,8 +77,8 @@ async function startPost(popup: Page, part: string, files: number): Promise<stri
 test('a feed lists one row per post with what it holds, and never the ad', async ({ magpie }) => {
   const { popup } = await openFeed(magpie);
   const rows = popup.getByTestId('candidate');
-  // gallery, image, gif, video, hls video, link, text. The ad is not a shreddit-post.
-  await expect(rows).toHaveCount(7);
+  // gallery, image, gif, video, hls video. A link or text post has nothing to save, and the ad is not a shreddit-post.
+  await expect(rows).toHaveCount(5);
   await expect(popup.locator('[data-testid="candidate"][data-url*="/comments/ad1/"]')).toHaveCount(0);
   await expect(post(popup, '/comments/gal1/')).toContainText('r/magpietest · Gallery');
   await expect(post(popup, '/comments/gal1/').getByTestId('candidate-title')).toHaveText('Four noisy squares');
@@ -86,18 +86,13 @@ test('a feed lists one row per post with what it holds, and never the ad', async
   await expect(post(popup, '/comments/gif1/')).toContainText('GIF');
   await expect(post(popup, '/comments/vid1/')).toContainText('Video 720p');
   await expect(post(popup, '/comments/hls1/')).toContainText('Video');
-  await expect(post(popup, '/comments/lnk1/')).toContainText('Link');
+  await expect(post(popup, '/comments/lnk1/')).toHaveCount(0);
+  await expect(post(popup, '/comments/txt1/')).toHaveCount(0);
   // Rows in page order, top of the page first.
   await expect(rows.first()).toHaveAttribute('data-url', /gal1/);
-  await expect(rows.last()).toHaveAttribute('data-url', /txt1/);
+  await expect(rows.last()).toHaveAttribute('data-url', /hls1/);
   // The post's preview is its tile; nothing is fetched to make one.
   await expect(post(popup, '/comments/gal1/').getByTestId('thumb')).toHaveAttribute('src', /\/media\/reddit\/single\.jpg/);
-
-  // A link post has nothing to save, and the sheet says so without a button.
-  await post(popup, '/comments/lnk1/').getByRole('button').first().click();
-  const sheet = popup.getByTestId('sheet');
-  await expect(sheet).toContainText('Not hosted on Reddit');
-  await expect(sheet.getByTestId('start')).toHaveCount(0);
 });
 
 test('gallery: every original saved byte for byte into one folder, one history entry for the post', async ({ magpie }) => {
@@ -119,7 +114,7 @@ test('gallery: every original saved byte for byte into one folder, one history e
   await expect(popup.getByTestId('job-group').first()).toContainText('4 files');
 
   const { jobId, filename } = await finished(popup, previous);
-  expect(filename).toBe('Reddit/fixture/magpietest/2026-10-28/Four noisy squares');
+  expect(filename).toBe('Reddit/fixture/magpietest/Four noisy squares');
   await view(popup, 'History');
   const entry = popup.locator(`[data-testid="archive-entry"][data-job-id="${jobId}"]`);
   await expect(entry).toContainText('4 files');
@@ -150,10 +145,12 @@ test('gallery: every original saved byte for byte into one folder, one history e
   expect(body.downloaded).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/);
   expect(body.files).toEqual([1, 2, 3, 4].map((n) => ({ name: `0${n}.png`, source: `http://127.0.0.1:8787/crawl/reddit/g${n}.png` })));
 
-  // Saved: the post stays on This page, gray, marked as downloaded with its folder and file count.
+  // Saved: the post stays where it was on This page, with a check mark that names its folder and file count.
   await view(popup, 'This page');
   await expect(row).toHaveAttribute('data-state', 'archived');
   await expect(row.getByTestId('archived-badge')).toHaveAttribute('title', /Four noisy squares \(4 files\)$/);
+  await expect(popup.getByTestId('candidate').first()).toHaveAttribute('data-url', /gal1/);
+  await expect(row).toContainText('r/magpietest · Gallery');
 });
 
 test('gif: the original GIF, not the MP4 the player uses', async ({ magpie }) => {
@@ -161,7 +158,7 @@ test('gif: the original GIF, not the MP4 the player uses', async ({ magpie }) =>
   const previous = await newestEntry(popup);
   const [id] = await startPost(popup, '/comments/gif1/', 1);
   const { filename } = await finished(popup, previous);
-  expect(filename).toBe('Reddit/fixture/magpietest/2026-10-28/A test pattern.gif');
+  expect(filename).toBe('Reddit/fixture/magpietest/A test pattern.gif');
   const file = await magpie.exportJob(popup, id!, 'reddit-gif.gif');
   expect(md5(readFileSync(file))).toBe(fixtureMd5('anim.gif'));
   // A single file gets its .json beside it, naming that one file.
@@ -175,7 +172,7 @@ test('video: the largest packaged MP4, audio included, in one fetch', async ({ m
   const previous = await newestEntry(popup);
   const [id] = await startPost(popup, '/comments/vid1/', 1);
   const { filename } = await finished(popup, previous);
-  expect(filename).toBe('Reddit/fixture/magpietest/2026-10-28/Harbor with audio.mp4');
+  expect(filename).toBe('Reddit/fixture/magpietest/Harbor with audio.mp4');
   const file = await magpie.exportJob(popup, id!, 'reddit-video.mp4');
   expect(md5(readFileSync(file))).toBe(fixtureMd5('m2-res_720p.mp4'));
   expectAvPair(file);
@@ -186,7 +183,7 @@ test('video without packaged MP4s: the HLS master at its best quality, audio mer
   const previous = await newestEntry(popup);
   const [id] = await startPost(popup, '/comments/hls1/', 1);
   const { filename } = await finished(popup, previous);
-  expect(filename).toBe('Reddit/fixture/magpietest/2026-10-28/Night train, HLS only.mp4');
+  expect(filename).toBe('Reddit/fixture/magpietest/Night train, HLS only.mp4');
   const file = await magpie.exportJob(popup, id!, 'reddit-hls.mp4');
   expectFramesMatch(file, '720');
   expectAudioMatch(file);
@@ -217,7 +214,7 @@ test('playing posts: the streams their players load go under the posts, with no 
   expect(urls).toHaveLength(posts + 1);
 });
 
-test('a post page: a stream the post does not list is still filed by user, subreddit and date', async ({ magpie }) => {
+test('a post page: a stream the post does not list is still filed by user and subreddit', async ({ magpie }) => {
   const url = 'http://127.0.0.1:8787/r/magpietest/comments/lnk1/an_article/';
   const post = '<shreddit-post id="t3_lnk1" created-timestamp="2026-10-28T10:00:00.000000+0000" post-type="link" permalink="/r/magpietest/comments/lnk1/an_article/" content-href="https://example.com/clip" post-title="An article elsewhere" subreddit-prefixed-name="r/magpietest" author="fixture"></shreddit-post>';
   await magpie.context.route(url, (r) => r.fulfill({ contentType: 'text/html', body: `<!doctype html><title>An embedded clip</title>${post}` }));
@@ -225,15 +222,18 @@ test('a post page: a stream the post does not list is still filed by user, subre
   await page.goto(url);
   await page.evaluate(() => fetch('/media/hls-fmp4/master.m3u8').then((r) => r.text()));
   const popup = await magpie.popupFor(page);
+  // The clip is the only row: the link post around it has nothing to save.
+  await expect(popup.locator('[data-testid="candidate"][data-url*="/hls-fmp4/"]')).toBeVisible({ timeout: 15_000 });
+  await expect(popup.getByTestId('candidate')).toHaveCount(1);
   const dir = await magpie.keepNames(page);
   await popup.locator('[data-testid="candidate"][data-url*="/hls-fmp4/"]').getByRole('button').first().click();
-  await expect(popup.getByTestId('save-as')).toHaveAttribute('title', /^Downloads\/Reddit\/fixture\/magpietest\/2026-10-28\/An embedded clip.*\.mp4$/, { timeout: 15_000 });
+  await expect(popup.getByTestId('save-as')).toHaveAttribute('title', /^Downloads\/Reddit\/fixture\/magpietest\/An embedded clip.*\.mp4$/, { timeout: 15_000 });
   await popup.getByTestId('sheet').getByTestId('start').click();
   const saved = () => readdirSync(dir, { recursive: true }).map((f) => String(f).replaceAll('\\', '/')).filter((f) => f.endsWith('.mp4'));
-  await expect.poll(saved, { timeout: 60_000 }).toEqual([expect.stringMatching(/^Reddit\/fixture\/magpietest\/2026-10-28\/An embedded clip.*\.mp4$/)]);
+  await expect.poll(saved, { timeout: 60_000 }).toEqual([expect.stringMatching(/^Reddit\/fixture\/magpietest\/An embedded clip.*\.mp4$/)]);
 });
 
-test('on disk: username, subreddit, date, title, and a name already taken gets the post id', async ({ magpie }) => {
+test('on disk: username, subreddit, title, and a name already taken gets the post id', async ({ magpie }) => {
   const { page, popup } = await openFeed(magpie);
   const dir = await magpie.keepNames(page);
   const tree = () =>
@@ -241,7 +241,7 @@ test('on disk: username, subreddit, date, title, and a name already taken gets t
       .filter((f) => f.isFile())
       .map((f) => relative(dir, join(f.parentPath, f.name)).replaceAll('\\', '/'))
       .sort();
-  const at = 'Reddit/fixture/magpietest/2026-10-28';
+  const at = 'Reddit/fixture/magpietest';
 
   await startPost(popup, '/comments/gif1/', 1);
   await startPost(popup, '/comments/gal1/', 4);
