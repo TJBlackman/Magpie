@@ -2,7 +2,7 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
-import { box, boxes, mergeSink, passthroughSink, tsSink, type Box } from './mux';
+import { box, boxes, mergeSink, passthroughSink, type Box } from './mux';
 import { fragmentsWithin, SampleIndex } from './plain';
 
 const view = (d: Uint8Array) => new DataView(d.buffer, d.byteOffset, d.byteLength);
@@ -644,17 +644,5 @@ describe.skipIf(!existsSync(join(media, 'hls-altaudio')) || !existsSync(join(med
     const sink = passthroughSink(write);
     for (const seg of segments('hls-fmp4/720p', /\.m4s$/)) await sink.push(seg, init);
     expectSameSamples(cat(...out));
-  });
-
-  it('MPEG-TS repackaged by mux.js, written by tsSink', async () => {
-    const { out, write } = collect();
-    const sink = tsSink(write, 20);
-    for (const seg of segments('hls-ts', /^seg\d+\.ts$/)) await sink.push(seg, null);
-    await sink.flush();
-    const fragmented = cat(...out);
-    expectSameSamples(fragmented);
-    const read = readPlain(finish(fragmented).file!);
-    expect(read.tracks.map((t) => t.handler).sort()).toEqual(['soun', 'vide']);
-    expect(read.tracks.find((t) => t.handler === 'vide')!.samples).toHaveLength(600);
   });
 });

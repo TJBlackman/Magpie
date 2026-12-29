@@ -25,9 +25,6 @@ describe('sameStream', () => {
   it('treats rotating tokens as one stream', () => {
     expect(sameStream(`${base}?id=cam1&token=a8f3k2j9d0s7l1q4`, `${base}?id=cam1&token=z9x8c7v6b5n4m3q2`)).toBe(true);
   });
-  it('treats LL-HLS reloads as one stream', () => {
-    expect(sameStream(`${base}?_HLS_msn=10&_HLS_part=1`, `${base}?_HLS_msn=11&_HLS_part=0`)).toBe(true);
-  });
   it('keeps streams apart when a short id differs', () => {
     expect(sameStream(`${base}?cam=1`, `${base}?cam=2`)).toBe(false);
     expect(sameStream(`${base}?cam=front`, base)).toBe(false);

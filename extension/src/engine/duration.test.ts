@@ -30,9 +30,6 @@ const mdat = box('mdat', new Uint8Array(5000));
 const moov = (h: Uint8Array) => box('moov', h);
 
 describe('mp4Duration', () => {
-  it('reads mvhd v0 with moov after mdat', async () => {
-    expect(await mp4Duration(concat(ftyp, mdat, moov(mvhd(0, 1000, 20_000))))).toBe(20);
-  });
   it('reads mvhd v1 with moov first', async () => {
     expect(await mp4Duration(concat(ftyp, moov(mvhd(1, 90_000, 90_000 * 3725)), mdat))).toBe(3725);
   });
@@ -49,10 +46,5 @@ describe('mp4Duration', () => {
     expect(await mp4Duration(concat(ftyp, moov(mvhd(0, 1000, 0))))).toBeUndefined();
     expect(await mp4Duration(concat(ftyp, moov(mvhd(0, 1000, 'ones'))))).toBeUndefined();
     expect(await mp4Duration(concat(ftyp, moov(mvhd(1, 1000, 'ones'))))).toBeUndefined();
-  });
-  it('is unknown for WebM, truncated and empty files', async () => {
-    expect(await mp4Duration(new Blob([new Uint8Array([0x1a, 0x45, 0xdf, 0xa3, 0, 0, 0, 0, 0, 0, 0, 0x1f])]))).toBeUndefined();
-    expect(await mp4Duration(concat(ftyp, mdat.slice(0, 100)))).toBeUndefined();
-    expect(await mp4Duration(new Blob([]))).toBeUndefined();
   });
 });

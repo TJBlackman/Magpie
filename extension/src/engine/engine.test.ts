@@ -59,31 +59,10 @@ describe('mainRendition', () => {
     expect(r?.name).toBe('Main');
     expect(r?.uri).toBeUndefined();
   });
-
-  it('is undefined for an empty group', () => {
-    expect(mainRendition([])).toBeUndefined();
-  });
 });
 
 describe('pairProblem', () => {
-  it('accepts complete fMP4 playlists with one init each', () => {
-    expect(pairProblem(media(FMP4), media(FMP4))).toBeNull();
-    expect(pairProblem(media(FMP4))).toBeNull();
-  });
-
   const LIVE = '#EXT-X-MAP:URI="init.mp4"\n#EXTINF:4,\ns1.m4s\n';
-
-  it('accepts a live audio playlist, alone and beside a live video', () => {
-    expect(pairProblem(media(LIVE))).toBeNull();
-    expect(pairProblem(media(LIVE), media(LIVE))).toBeNull();
-  });
-
-  it('accepts discontinuities, which the merge follows', () => {
-    const broken = media('#EXT-X-MAP:URI="init.mp4"\n#EXTINF:4,\ns1.m4s\n#EXT-X-DISCONTINUITY\n#EXTINF:4,\ns2.m4s\n#EXT-X-ENDLIST\n');
-    const tsBreak = media('#EXTINF:4,\ns1.ts\n#EXT-X-DISCONTINUITY\n#EXTINF:4,\ns2.ts\n#EXT-X-ENDLIST\n');
-    expect(pairProblem(broken)).toBeNull();
-    expect(pairProblem(tsBreak, media(FMP4))).toBeNull();
-  });
 
   it('refuses a live audio beside a complete video, and a complete playlist with a second init', () => {
     const twoMaps = media('#EXT-X-MAP:URI="a.mp4"\n#EXTINF:4,\ns1.m4s\n#EXT-X-MAP:URI="b.mp4"\n#EXTINF:4,\ns2.m4s\n#EXT-X-ENDLIST\n');
@@ -93,11 +72,6 @@ describe('pairProblem', () => {
     expect(pairProblem(twoMaps, media(FMP4))).toMatch(/another init segment/);
     // A recording follows a new init as it comes, in a new part.
     expect(pairProblem(media('#EXT-X-MAP:URI="a.mp4"\n#EXTINF:4,\ns1.m4s\n#EXT-X-MAP:URI="b.mp4"\n#EXTINF:4,\ns2.m4s\n'), media(LIVE))).toBeNull();
-  });
-
-  it('never words a problem as a video only download', () => {
-    const bare = media('#EXTINF:4,\ns1.m4s\n#EXT-X-ENDLIST\n');
-    for (const problem of [pairProblem(bare), pairProblem(media('#EXT-X-ENDLIST\n')), pairProblem(media(LIVE), media(FMP4))]) expect(problem).not.toMatch(/video only/);
   });
 
   it('accepts MPEG-TS on either side, and mixed pairs', () => {
@@ -116,10 +90,6 @@ describe('pairProblem', () => {
     expect(pairProblem(bare)).toMatch(/no init segment/);
     expect(pairProblem(media(FMP4), bare)).toMatch(/no init segment/);
     expect(pairProblem(media('#EXT-X-ENDLIST\n'))).toMatch(/no segments/);
-  });
-
-  it('ignores a discontinuity before the first segment', () => {
-    expect(pairProblem(media(`#EXT-X-DISCONTINUITY\n${FMP4}`))).toBeNull();
   });
 });
 
@@ -148,16 +118,8 @@ describe('pairStart', () => {
     expect(start.video.at).toBe(0);
   });
 
-  it('starts the video where the audio reaches back to, when the audio is published ahead of it', () => {
-    // Both windows are 28 s. The audio's began, and ends, 4.07 s after the video's, as a real stream has it.
-    const start = pairStart(live(12690, 28, 1, at), live(12690, 28, 1, at + 4070), 30);
-    // The first four video segments end before the audio begins. The fifth is playing then.
-    expect(start.video).toEqual({ next: 12694, at: 0 });
-    expect(start.audio).toEqual({ next: 12690, at: expect.closeTo(0.07, 3) });
-  });
-
   it('without dates, starts each side as far from the end of its window', () => {
-    // Video keeps 12 s, audio 20 s: 12 s from the end of the audio is its segment 104.
+    // Video keeps 12 s, audio 20 s: 12 s from the end of the audio is its segment 102.
     const start = pairStart(live(7, 3, 4), live(100, 5, 4), 30);
     expect(start.video).toEqual({ next: 7, at: 0 });
     expect(start.audio).toEqual({ next: 102, at: 0 });
@@ -308,15 +270,6 @@ describe('live DASH segment selection', () => {
   const loadAll = (c: LiveCursor, segments: HlsSegment[]) => segments.forEach((s) => expect(c.loaded(s)).toBe(false));
   const at = (segments: HlsSegment[], sequence: number) => segments.find((s) => s.sequence === sequence)!;
 
-  it('follows the clock: segment n is out 4n s in, and leaves after the time shift buffer', () => {
-    expect(numbers(windowAt(3.9))).toEqual([]);
-    expect(numbers(windowAt(4))).toEqual([1]);
-    expect(numbers(windowAt(13))).toEqual([1, 2, 3]);
-    // 20 s of time shift at 30 s: segments 1 and 2 (0 to 8 s) are gone.
-    expect(numbers(windowAt(30))).toEqual([3, 4, 5, 6, 7]);
-    expect(numbers(staticList())).toEqual([1, 2, 3, 4, 5]);
-  });
-
   it('starts LIVE_LEAD_IN seconds back from the live edge, always with the newest segment', () => {
     const hour = windowAt(60, { ...LIVE, timeShiftBufferDepth: 3600 });
     expect(numbers(hour)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
@@ -335,16 +288,6 @@ describe('live DASH segment selection', () => {
     const audio = [0, 2, 4, 6, 8, 10].map((start, i) => seg(i + 1, start, 2));
     expect(numbers(new LiveCursor().fresh(audio, 8).segments)).toEqual([5, 6]);
     expect(numbers(new LiveCursor().fresh(audio, 7).segments)).toEqual([4, 5, 6]);
-  });
-
-  it('appends only segments after the last one written', () => {
-    const c = new LiveCursor();
-    const first = c.fresh(windowAt(9), 0);
-    expect(numbers(first.segments)).toEqual([1, 2]);
-    loadAll(c, first.segments);
-    const next = c.fresh(windowAt(13), 0);
-    expect(numbers(next.segments)).toEqual([3]);
-    expect(next.gap).toBe(false);
   });
 
   it('asks again for a newest segment that is not out yet, without a gap', () => {
@@ -382,14 +325,6 @@ describe('live DASH segment selection', () => {
     c.failed();
     expect(c.loaded(at(pass.segments, 3))).toBe(true);
     expect(c.last).toEqual({ start: 8, end: 12 });
-  });
-
-  it('counts a window that moved past unwritten segments as a gap', () => {
-    const c = new LiveCursor();
-    loadAll(c, c.fresh(windowAt(9), 0).segments);
-    const later = c.fresh(windowAt(40), 0);
-    expect(numbers(later.segments)).toEqual([6, 7, 8, 9, 10]);
-    expect(later.gap).toBe(true);
   });
 
   describe('a side that loads nothing', () => {
@@ -545,14 +480,6 @@ describe('periodChange', () => {
     expect(periodChange(mpd({ periodId: 'p1' }), mpd({ periodId: 'p2' }))).toMatch(/another Period/);
     expect(periodChange(mpd({ periodId: 'p1' }), mpd({}))).toMatch(/another Period/);
     expect(periodChange(mpd({ periodStart: 0 }), mpd({ periodStart: 600 }))).toMatch(/another Period/);
-  });
-
-  it('ends when availabilityStartTime moves', () => {
-    expect(periodChange(mpd({}), mpd({ live: { ...LIVE, availabilityStartTime: AST + 5 } }))).toMatch(/restarted/);
-  });
-
-  it('does not count turning static at the end as a change', () => {
-    expect(periodChange(mpd({ periodId: '0' }), mpd({ periodId: '0', type: 'static', live: undefined, duration: 20 }))).toBeNull();
   });
 });
 

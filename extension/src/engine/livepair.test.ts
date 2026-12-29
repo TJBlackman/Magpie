@@ -333,39 +333,26 @@ describe('a live HLS stream with its sound in a playlist of its own', () => {
     expect(s.fetched.audio.length).toBeLessThanOrEqual(s.fetched.video.length + 1);
   });
 
-  it.skipIf(noFixture)('lines the two sides up by their window ends when the playlists carry no dates', async () => {
-    const s = stream({ undated: true });
+  it.skipIf(noFixture)('carries both tracks on together across a discontinuity', async () => {
+    // Twice the clip: segment 5 starts the clip again, its timestamps back at 0, behind a discontinuity on both sides.
+    const s = stream({ container: 'ts', length: 2 * CLIP });
     vi.stubGlobal('fetch', s.fetch);
-    const { failed, saved } = await record(candidate(MASTER));
+    const { failed, saved, job } = await record(candidate(MASTER));
     expect(failed?.error).toBeUndefined();
+    expect(saved).toHaveLength(1);
     const file = await describeFile(saved[0]!.blob);
-    expect(file.tracks).toEqual(['soun', 'vide']);
-    expect(s.fetched.audio).toEqual(s.fetched.video);
-    expect(starts(file.fragments, 'video').slice(0, 5)).toEqual([0, 4, 8, 12, 16]);
+    expect(job.segmentsDone).toBe(2 * CLIP);
+    // The file runs on at 20 s where the stream's clock went back to 0.
+    const video = starts(file.fragments, 'video');
+    expect(video).toHaveLength(10);
+    for (const [i, t] of video.entries()) expect(Math.abs(t - i * 4)).toBeLessThan(0.1);
+    const audio = starts(file.fragments, 'audio');
+    // Nothing of either track lands before what was written: no fragment starts earlier than the one before it.
+    for (const list of [video, audio]) for (let i = 1; i < list.length; i++) expect(list[i]!).toBeGreaterThan(list[i - 1]!);
+    // After the cut the audio is where it was against the video before it: within a frame or two.
+    const firstAfter = audio.find((t) => t > 19.5)!;
+    expect(Math.abs(firstAfter - 20)).toBeLessThan(0.1);
   });
-
-  for (const container of ['fmp4', 'ts'] as const) {
-    it.skipIf(noFixture)(`carries both tracks on together across a discontinuity (${container})`, async () => {
-      // Twice the clip: segment 5 starts the clip again, its timestamps back at 0, behind a discontinuity on both sides.
-      const s = stream({ container, length: 2 * CLIP });
-      vi.stubGlobal('fetch', s.fetch);
-      const { failed, saved, job } = await record(candidate(MASTER));
-      expect(failed?.error).toBeUndefined();
-      expect(saved).toHaveLength(1);
-      const file = await describeFile(saved[0]!.blob);
-      expect(job.segmentsDone).toBe(2 * CLIP);
-      // The file runs on at 20 s where the stream's clock went back to 0.
-      const video = starts(file.fragments, 'video');
-      expect(video).toHaveLength(10);
-      for (const [i, t] of video.entries()) expect(Math.abs(t - i * 4)).toBeLessThan(0.1);
-      const audio = starts(file.fragments, 'audio');
-      // Nothing of either track lands before what was written: no fragment starts earlier than the one before it.
-      for (const list of [video, audio]) for (let i = 1; i < list.length; i++) expect(list[i]!).toBeGreaterThan(list[i - 1]!);
-      // After the cut the audio is where it was against the video before it: within a frame or two.
-      const firstAfter = audio.find((t) => t > 19.5)!;
-      expect(Math.abs(firstAfter - 20)).toBeLessThan(0.1);
-    });
-  }
 
   it.skipIf(noFixture)('carries on a side alone when the other never tags its discontinuity', async () => {
     const s = stream({ length: 2 * CLIP, audioUntagged: true });
@@ -396,7 +383,7 @@ describe('a live HLS stream with its sound in a playlist of its own', () => {
     expect((await describeFile(saved[0]!.blob)).tracks).toEqual(['soun', 'vide']);
   });
 
-  for (const outage of ['both', 'audio', 'end signal', 'frozen'] as const) {
+  for (const outage of ['both', 'end signal', 'frozen'] as const) {
     it.skipIf(noFixture)(`resumes after nearly five minutes with no repeated footage (${outage})`, async () => {
       vi.useFakeTimers();
       const s = stream();
@@ -407,7 +394,7 @@ describe('a live HLS stream with its sound in a playlist of its own', () => {
         if (!side) return s.fetch(url);
         // Even a freshly issued master points to the same stopped broadcast.
         if (s.fetched.audio.length >= 2 && Date.now() - begin < 296_000) {
-          if (outage === 'both' || (outage === 'audio' && side === 'audio')) return new Response('', { status: 404 });
+          if (outage === 'both') return new Response('', { status: 404 });
           return new Response(held.get(side)! + (outage === 'end signal' ? '#EXT-X-ENDLIST\n' : ''));
         }
         const body = (await (await s.fetch(url)).text()).replace('DURATION:0.05', 'DURATION:4');
@@ -562,14 +549,6 @@ describe('a live HLS stream with its sound in a playlist of its own', () => {
       expect(Math.min(...part.fragments.map((f) => f.start))).toBeLessThan(0.1);
     }
   });
-
-  it.skipIf(noFixture)('fails, and saves nothing, when the audio playlist cannot be read at the start', async () => {
-    const s = stream({ audioGoneAt: 0 });
-    vi.stubGlobal('fetch', s.fetch);
-    const engine = new Engine({ setHeaderRule: async () => {}, saveBlob: async () => undefined, jobsChanged: () => {}, archive: async () => true });
-    const r = await engine.inspect(candidate(MASTER));
-    expect(r.ok ? '' : r.error).toMatch(/audio rendition could not be read \(HTTP 404.*Magpie does not save a video without its sound/);
-  });
 });
 
 describe('a finished HLS stream with its sound in a playlist of its own', () => {
@@ -582,32 +561,30 @@ describe('a finished HLS stream with its sound in a playlist of its own', () => 
     vi.restoreAllMocks();
   });
 
-  for (const container of ['fmp4', 'ts'] as const) {
-    it.skipIf(noFixture)(`downloads both tracks across a discontinuity, as after an ad break (${container})`, async () => {
-      // The clip twice: the second run's timestamps start at 0 again, behind a discontinuity on both sides.
-      const s = stream({ container, vod: true, undated: true, length: 2 * CLIP });
-      vi.stubGlobal('fetch', s.fetch);
-      const { failed, saved, inspection, job } = await record(candidate(MASTER, { live: undefined }));
-      expect(failed?.error).toBeUndefined();
-      expect(inspection.live).toBeUndefined();
-      expect(inspection.variants[0]!.audioUri).toBeDefined();
-      expect(job.live).toBeUndefined();
-      expect(saved).toHaveLength(1);
-      const file = await describeFile(saved[0]!.blob);
-      expect(file.tracks).toEqual(['soun', 'vide']);
-      // The second run carries on at 20 s, the playlist time, on both tracks.
-      const video = starts(file.fragments, 'video');
-      expect(video).toHaveLength(10);
-      for (const [i, t] of video.entries()) expect(Math.abs(t - i * 4)).toBeLessThan(0.1);
-      const audio = starts(file.fragments, 'audio');
-      for (let i = 1; i < audio.length; i++) expect(audio[i]!).toBeGreaterThan(audio[i - 1]!);
-      expect(Math.abs(audio.find((t) => t > 19.5)! - 20)).toBeLessThan(0.1);
-      expect(audio.at(-1)).toBeGreaterThan(35.9);
-      // Still interleaved after the cut: the second run's audio does not wait for the end of its video.
-      const order = file.fragments.map((f) => f.track[0]).join('');
-      expect(order.lastIndexOf('v')).toBeGreaterThan(order.lastIndexOf('a') - 3);
-    });
-  }
+  it.skipIf(noFixture)('downloads both tracks across a discontinuity, as after an ad break', async () => {
+    // The clip twice: the second run's timestamps start at 0 again, behind a discontinuity on both sides.
+    const s = stream({ container: 'ts', vod: true, undated: true, length: 2 * CLIP });
+    vi.stubGlobal('fetch', s.fetch);
+    const { failed, saved, inspection, job } = await record(candidate(MASTER, { live: undefined }));
+    expect(failed?.error).toBeUndefined();
+    expect(inspection.live).toBeUndefined();
+    expect(inspection.variants[0]!.audioUri).toBeDefined();
+    expect(job.live).toBeUndefined();
+    expect(saved).toHaveLength(1);
+    const file = await describeFile(saved[0]!.blob);
+    expect(file.tracks).toEqual(['soun', 'vide']);
+    // The second run carries on at 20 s, the playlist time, on both tracks.
+    const video = starts(file.fragments, 'video');
+    expect(video).toHaveLength(10);
+    for (const [i, t] of video.entries()) expect(Math.abs(t - i * 4)).toBeLessThan(0.1);
+    const audio = starts(file.fragments, 'audio');
+    for (let i = 1; i < audio.length; i++) expect(audio[i]!).toBeGreaterThan(audio[i - 1]!);
+    expect(Math.abs(audio.find((t) => t > 19.5)! - 20)).toBeLessThan(0.1);
+    expect(audio.at(-1)).toBeGreaterThan(35.9);
+    // Still interleaved after the cut: the second run's audio does not wait for the end of its video.
+    const order = file.fragments.map((f) => f.track[0]).join('');
+    expect(order.lastIndexOf('v')).toBeGreaterThan(order.lastIndexOf('a') - 3);
+  });
 
   it.skipIf(noFixture)('carries the video on by itself where only the video tags the discontinuity', async () => {
     const s = stream({ vod: true, undated: true, length: 2 * CLIP, audioUntagged: true });

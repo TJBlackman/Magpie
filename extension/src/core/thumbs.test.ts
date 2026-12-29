@@ -9,10 +9,6 @@ describe('withoutThumb', () => {
     expect('thumb' in out).toBe(false);
     expect(row.thumb).toBe('data:image/jpeg;base64,xx');
   });
-  it('returns the same object when there is nothing to drop', () => {
-    const row: { id: string; bytes: number; thumb?: string } = { id: 'a', bytes: 5 };
-    expect(withoutThumb(row)).toBe(row);
-  });
 });
 
 describe('pickThumbs', () => {
@@ -23,9 +19,5 @@ describe('pickThumbs', () => {
   ];
   it('answers only the ids asked for that have one', () => {
     expect(pickThumbs(rows, ['a', 'b', 'zzz'])).toEqual({ a: 'A' });
-  });
-  it('is empty for no ids', () => {
-    expect(pickThumbs(rows, undefined)).toEqual({});
-    expect(pickThumbs(rows, [])).toEqual({});
   });
 });

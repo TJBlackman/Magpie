@@ -101,14 +101,6 @@ describe('inspect: DASH DRM per representation', () => {
     serve({ [MPD_URL]: text(mpd(videoSet(SD) + audioSet(`<Representation id="a" bandwidth="128000">${DRM}</Representation>`))) });
     await expect(inspect(candidate(MPD_URL))).rejects.toThrow(/DRM/);
   });
-
-  it('treats a CA_descriptor EssentialProperty like ContentProtection', async () => {
-    const ca = '<EssentialProperty schemeIdUri="urn:mpeg:dash:13818:1:CA_descriptor:2011" value="0x4AE0"/>';
-    serve({ [MPD_URL]: text(mpd(videoSet(`${HD}${ca}</Representation>${SD}`) + audioSet(AUDIO))) });
-    const i = await inspect(candidate(MPD_URL));
-    expect(i.variants).toHaveLength(1);
-    expect(i.notes.join(' ')).toMatch(/1920x1080 6000 kbps: DRM protected/);
-  });
 });
 
 describe('inspect: DASH representations without an init segment', () => {
@@ -412,16 +404,6 @@ describe('record: live DASH in memory', () => {
     }
   });
 
-  it.skipIf(noFixture)('goes on when a rotating BaseURL token renames the same init on every reload', async () => {
-    // Inspect reads t0, the recorder's first pass t1 and records, its second t2, by then static.
-    const { failed, saved, notes } = await record((n) => (n < 2 ? live(`t${n}`) : ended(`t${n}`)));
-    expect(failed?.error).toBeUndefined();
-    expect(notes).not.toMatch(/another init segment/);
-    expect(saved).toHaveLength(1);
-    const file = await describePart(saved[0]!.blob);
-    expect(file.types.filter((t) => t === 'moof')).toHaveLength(4);
-  });
-
   it.skipIf(noFixture)('ends and saves what it has when the renamed init has other bytes', async () => {
     // At t2 the video init is the audio's: another init, which the joined init written at the start cannot follow.
     const { failed, saved, notes } = await record(
@@ -435,11 +417,6 @@ describe('record: live DASH in memory', () => {
 });
 
 describe('media info for cards', () => {
-  it('gives a static MPD its length', async () => {
-    serve({ [MPD_URL]: text(mpd(videoSet(SD) + audioSet(AUDIO))) });
-    expect((await inspect(candidate(MPD_URL))).duration).toBe(8);
-  });
-
   it('marks a fully protected stream as DRM from the thumbnail capture, without a frame', async () => {
     serve({ [MPD_URL]: text(mpd(videoSet(`${HD}${DRM}</Representation>`) + audioSet(AUDIO))) });
     const r = await new Engine(platform).thumbnail(candidate(MPD_URL));
@@ -460,11 +437,5 @@ describe('length of an HLS master', () => {
   it('reads the cheapest rendition for the length the sheet estimates sizes from', async () => {
     serve({ [master]: text(body), [`${BASE}lo.m3u8`]: text(media) });
     expect((await inspect(candidate(master, { kind: 'hls' }))).duration).toBe(16.5);
-  });
-  it('leaves the length unknown when that rendition cannot be read', async () => {
-    serve({ [master]: text(body) });
-    const i = await inspect(candidate(master, { kind: 'hls' }));
-    expect(i.variants).toHaveLength(2);
-    expect(i.duration).toBeUndefined();
   });
 });

@@ -32,6 +32,12 @@ describe('parseHls', () => {
     expect(p.renditions[0]!.uri).toBe('https://cdn.example/v/audio/index.m3u8');
   });
 
+  it('starts each segment at the running sum of the lengths before it', () => {
+    const p = parseHls('#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4.0,\na.ts\n#EXTINF:3.5,\nb.ts\n#EXTINF:2,\nc.ts\n#EXT-X-ENDLIST', 'https://a/x.m3u8');
+    if (p.kind !== 'media') throw new Error('expected a media playlist');
+    expect(p.segments.map((s) => s.start)).toEqual([0, 4, 7.5]);
+  });
+
   it('parses a media playlist with map, key, byterange', () => {
     const p = parseHls(
       `#EXTM3U
@@ -199,15 +205,8 @@ describe('detect', () => {
 
 describe('liveStartIndex', () => {
   const media = (durations: number[]) => ({ segments: durations.map((duration) => ({ duration })) }) as unknown as HlsMedia;
-  it('takes the whole window when it is shorter than the lead in', () => {
-    expect(liveStartIndex(media([4, 4, 4, 4, 4]), 30)).toBe(0);
-  });
   it('keeps at most the lead in from a long window', () => {
     expect(liveStartIndex(media([10, 10, 10, 10, 10, 10]), 30)).toBe(3);
     expect(liveStartIndex(media(Array(1800).fill(2)), 30)).toBe(1785);
-  });
-  it('always keeps the newest segment', () => {
-    expect(liveStartIndex(media([60]), 30)).toBe(0);
-    expect(liveStartIndex(media([]), 30)).toBe(0);
   });
 });

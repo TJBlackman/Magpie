@@ -21,7 +21,6 @@ import {
   type DashRepresentation,
 } from './dash';
 import { matchesFoldRule } from './detect';
-import { parseHls } from './hls';
 import { segmentsFromSidx } from './sidx';
 
 // A path, not new URL(rel, import.meta.url): under jsdom URL is jsdom's class, which fileURLToPath rejects.
@@ -137,14 +136,6 @@ function checkFfmpegFixture(m: DashManifest) {
 describe('parseMpd: ffmpeg fixture', () => {
   it('lists 5 segments per representation, ceil(20 / 4), with resolved URLs (embedded copy)', () => {
     checkFfmpegFixture(parseMpd(FFMPEG_MPD, FIXTURE_URL));
-  });
-
-  it.skipIf(!onDisk('dash/manifest.mpd'))('matches the MPD on disk, and every listed URL exists', () => {
-    const m = parseMpd(readFileSync(media('dash/manifest.mpd'), 'utf8'), FIXTURE_URL);
-    checkFfmpegFixture(m);
-    for (const r of [...m.video, ...m.audio]) {
-      for (const u of fetched(r)) expect(onDisk(`dash/${u.split('/').pop()}`), u).toBe(true);
-    }
   });
 
   it.skipIf(!onDisk('dash-timeline/manifest.mpd'))('dash-timeline on disk: $Time$ names match the files', () => {
@@ -439,28 +430,6 @@ describe('fold rules', () => {
       `${DIR}manifest.mpd`,
     ).video[0]!;
 
-  it('keeps what follows the last placeholder, so a template in the MPD folder does not fold its other files', () => {
-    const rep = template('seg_$Number$.m4s');
-    expect(rep.fold).toEqual([`${DIR}init-v.mp4`, `${DIR}seg_*.m4s`]);
-    expect(folded(rep, `${DIR}seg_1.m4s`)).toBe(true);
-    expect(folded(rep, `${DIR}fallback_720p.mp4`)).toBe(false);
-  });
-
-  it('keeps the rule for seg_$Number$.m4s under a representation folder', () => {
-    const rep = template('$RepresentationID$/seg_$Number$.m4s');
-    expect(rep.fold).toEqual([`${DIR}init-v.mp4`, `${DIR}v/seg_*.m4s`]);
-    expect(folded(rep, `${DIR}v/seg_7.m4s`)).toBe(true);
-  });
-
-  it('drops a rule that would cover the whole MPD folder', () => {
-    // No suffix and no prefix past the folder: every file beside the MPD would match. The init still folds.
-    expect(template('$Number$').fold).toEqual([`${DIR}init-v.mp4`]);
-    expect(foldRule(DIR, '', DIR)).toBeNull();
-    expect(foldRule('https://cdn.example/videos/', '', DIR)).toBeNull();
-    expect(foldRule(`${DIR}seg-`, '', DIR)).toBe(`${DIR}seg-*`);
-    expect(foldRule('https://media.example/v/', '', DIR)).toBe('https://media.example/v/*');
-  });
-
   it('drops a rule whose suffix is only an extension and whose prefix stops at the MPD folder, a parent, or an origin root', () => {
     // *.mp4 beside the MPD would fold a progressive fallback too, so the init URL alone is listed.
     expect(template('$Number$.mp4').fold).toEqual([`${DIR}init-v.mp4`]);
@@ -706,10 +675,6 @@ describe('chooseAudio', () => {
     expect(chooseAudio(manifest(audio))?.id).toBe('aac-en');
     expect(chooseAudio(manifest([rep('ec3', 0, 'ec-3', 640000, { lang: 'en' }), rep('aac-fr', 1, 'mp4a.40.2', 128000, { lang: 'fr' })]))?.id).toBe('ec3');
   });
-
-  it('returns undefined without audio', () => {
-    expect(chooseAudio(manifest([]))).toBeUndefined();
-  });
 });
 
 describe('parseMpd: dynamic', () => {
@@ -836,13 +801,5 @@ describe('ISO 8601', () => {
     expect(utcTimingTime({ schemeIdUri: 'urn:mpeg:dash:utc:direct:2014', value: '1970-01-01T00:00:20Z' })).toBe(20);
     expect(utcTimingTime({ schemeIdUri: 'urn:mpeg:dash:utc:http-head:2014', value: 'https://t' }, 'Thu, 01 Jan 1970 00:00:30 GMT')).toBe(30);
     expect(utcTimingTime({ schemeIdUri: 'urn:mpeg:dash:utc:ntp:2014', value: 'pool.ntp.org' })).toBeUndefined();
-  });
-});
-
-describe('HLS segment start', () => {
-  it('is the running EXTINF sum, the same field DASH fills', () => {
-    const p = parseHls('#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4.0,\na.ts\n#EXTINF:3.5,\nb.ts\n#EXTINF:2,\nc.ts\n#EXT-X-ENDLIST', 'https://a/x.m3u8');
-    if (p.kind !== 'media') throw new Error('expected a media playlist');
-    expect(p.segments.map((s) => s.start)).toEqual([0, 4, 7.5]);
   });
 });

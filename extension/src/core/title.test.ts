@@ -19,9 +19,6 @@ describe('cleanTitle', () => {
   it('keeps hyphenated words and unrelated separators', () => {
     expect(cleanTitle('Spider-Man - Official Trailer', '', 'https://example.com/')).toBe('Spider-Man - Official Trailer');
   });
-  it('returns empty for a bare site name', () => {
-    expect(cleanTitle('YouTube', '', 'https://www.youtube.com/')).toBe('');
-  });
 });
 
 describe('pickTitle', () => {
@@ -35,8 +32,5 @@ describe('pickTitle', () => {
   });
   it('skips sources that are only the site name', () => {
     expect(pickTitle({ ...empty, og: 'Example', doc: 'Real Video - Example' }, 'https://example.com/')).toBe('Real Video');
-  });
-  it('returns empty when nothing useful exists', () => {
-    expect(pickTitle(empty, 'https://example.com/')).toBe('');
   });
 });

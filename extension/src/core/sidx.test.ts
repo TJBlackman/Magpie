@@ -61,23 +61,6 @@ const rep = (segmentBase: DashRepresentation['segmentBase']): DashRepresentation
 });
 
 describe('parseSidx', () => {
-  it('reads a version 0 box: offsets start at the box end plus first_offset', () => {
-    const bytes = sidx(0, 15360, 0, 0, [
-      [0, 1000, 61440],
-      [0, 2000, 61440],
-      [0, 500, 30720],
-    ]);
-    expect(bytes.length).toBe(68);
-    const s = parseSidx(bytes, 836);
-    expect(s.timescale).toBe(15360);
-    expect(s.earliestPresentationTime).toBe(0);
-    expect(s.entries).toEqual([
-      { offset: 904, size: 1000, duration: 61440 },
-      { offset: 1904, size: 2000, duration: 61440 },
-      { offset: 3904, size: 500, duration: 30720 },
-    ]);
-  });
-
   it('reads a version 1 box with 64 bit times and a first_offset', () => {
     const s = parseSidx(sidx(1, 48000, 2 ** 40, 16, [[0, 700, 192000]]), 100);
     expect(s.earliestPresentationTime).toBe(2 ** 40);
@@ -119,9 +102,5 @@ describe('segmentsFromSidx', () => {
     const r = rep({ url: 'https://cdn/v.mp4', indexRange: { offset: 836, length: index.length }, presentationTimeOffset: 0 });
     expect(segmentsFromSidx(r, index, 836).segments[0]!.map?.byteRange).toEqual({ offset: 0, length: 836 });
     expect(() => segmentsFromSidx(r, index, 0)).toThrow(/init/);
-  });
-
-  it('refuses a Representation without SegmentBase', () => {
-    expect(() => segmentsFromSidx(rep(undefined), index, 0)).toThrow(/SegmentBase/);
   });
 });

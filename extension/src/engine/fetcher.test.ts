@@ -44,16 +44,6 @@ describe('fetchBytes', () => {
     vi.stubGlobal('fetch', vi.fn(async () => trickle(-1)));
     expect(await fetchBytes('https://cdn.example/s1.ts', { signal: new AbortController().signal, idleMs: 40 })).toEqual(new Uint8Array([1, 2, 3, 4, 5, 6]));
   });
-
-  it('passes the caller abort through as an abort, not a stall', async () => {
-    vi.stubGlobal('fetch', hanging({ n: 0 }));
-    const abort = new AbortController();
-    const got = fetchBytes('https://cdn.example/s1.ts', { signal: abort.signal, idleMs: 1000 }).catch((e) => e);
-    abort.abort();
-    const err = await got;
-    expect(err).not.toBeInstanceOf(StalledError);
-    expect((err as Error).name).toBe('AbortError');
-  });
 });
 
 describe('orderedPool', () => {

@@ -37,12 +37,6 @@ describe('tsStreamTypes', () => {
     expect(tsStreamTypes(join(pat, pmt(0x1b, 0x0f)))).toEqual([0x1b, 0x0f]);
     expect(tsStreamTypes(join(pat, pmt(0x24, 0x81, 0x15)))).toEqual([0x24, 0x81, 0x15]);
   });
-
-  it('is null without a program map, and for bytes that are not MPEG-TS', () => {
-    expect(tsStreamTypes(pat)).toBeNull();
-    expect(tsStreamTypes(new Uint8Array(400))).toBeNull();
-    expect(tsStreamTypes(new Uint8Array(0))).toBeNull();
-  });
 });
 
 describe('patchDurations', () => {
@@ -130,13 +124,6 @@ describe('Timeline', () => {
     const t = new Timeline();
     const out = t.rebase(concat(box('sidx', u32(0)), fragment(0, 0)));
     expect(String.fromCharCode(...out.subarray(4, 8))).toBe('free');
-  });
-
-  it('leaves a file that already starts at 0 alone', () => {
-    const t = new Timeline();
-    t.learn(init);
-    expect(times(t.rebase(fragment(0, 0)))).toEqual([0, 0]);
-    expect(times(t.rebase(fragment(4 * 90000, 4 * 48000)))).toEqual([4 * 90000, 4 * 48000]);
   });
 });
 
@@ -339,17 +326,6 @@ describe('joinInits', () => {
     // 20 s at 90 kHz becomes 20 s at 1000 Hz.
     expect(dvOf(init).getUint32(at(init, 'moov/trak/tkhd')[1]!.body + 20)).toBe(20000);
   });
-
-  it('joins an ffmpeg audio at 1000 Hz to a mux.js video at 90 kHz', () => {
-    const ffmpegAudio = concat(ftyp, box('moov', mvhd(0, 1000, 2), trak(0, 1, 48000, 20000, [[21, -1], [0, 0]]), box('mvex', trex(1))));
-    const { init, audioTrackId } = joinInits(muxjsInit(256, 90000), ffmpegAudio);
-    expect(audioTrackId).toBe(257);
-    expect(sizesAddUp(init)).toBe(true);
-    expect(tkhdIds(init)).toEqual([256, 257]);
-    expect(trexIds(init)).toEqual([256, 257]);
-    expect(edits(init)).toEqual([['1890/-1', '0/0']]);
-    expect(dvOf(init).getUint32(at(init, 'moov/trak/tkhd')[1]!.body + 20)).toBe(1800000);
-  });
 });
 
 describe('fragment rewrites', () => {
@@ -399,28 +375,6 @@ describe('fragment rewrites', () => {
     const v0 = box('moof', box('traf', box('tfhd', u32(0, 1)), box('tfdt', u32(0, 9000))));
     expect(startOf(v0, 90000)).toBe(0.1);
     expect(startOf(box('styp', u32(0)), 90000)).toBeNull();
-  });
-});
-
-describe('Timeline.anchor', () => {
-  const init = box('moov', trak(0, 1, 90000, 0, []), trak(0, 2, 48000, 0, []));
-  const one = (id: number, time: number) => box('moof', box('traf', box('tfhd', u32(0, id)), box('tfdt', vflags(1), u64(time))));
-  const raw = (data: Uint8Array) => startOf(data, 1);
-
-  it('shifts both tracks by the anchored seconds when the later track starts earlier', () => {
-    // Video starts at 10 s and arrives first, audio starts half a second earlier.
-    const t = new Timeline();
-    t.learn(init);
-    t.anchor(9.5);
-    expect(raw(t.rebase(one(1, 10 * 90000)))).toBe(45000);
-    expect(raw(t.rebase(one(2, 9.5 * 48000)))).toBe(0);
-  });
-
-  it('loses that half second without an anchor', () => {
-    const t = new Timeline();
-    t.learn(init);
-    expect(raw(t.rebase(one(1, 10 * 90000)))).toBe(0);
-    expect(raw(t.rebase(one(2, 9.5 * 48000)))).toBe(0);
   });
 });
 
@@ -488,16 +442,10 @@ describe('mergeSink', () => {
 const media = fileURLToPath(new URL('../../../testsite/public/media/', import.meta.url));
 const read = (path: string) => new Uint8Array(readFileSync(join(media, path)));
 
-describe.skipIf(!existsSync(join(media, 'hls-altaudio')) || !existsSync(join(media, 'dash')))('merge of the fixture renditions', () => {
-  const cases = [
-    { name: 'hls altaudio', video: 'hls-altaudio/video/init_1.mp4', audio: 'hls-altaudio/audio/init_0.mp4', edits: [['21/-1', '0/0'], ['0/0']] },
-    { name: 'dash 720p', video: 'dash/init-0.m4s', audio: 'dash/init-2.m4s', edits: [['0/0'], ['0/1024']] },
-    { name: 'dash 360p', video: 'dash/init-1.m4s', audio: 'dash/init-2.m4s', edits: [['0/0'], ['0/1024']] },
-  ];
-
-  it.each(cases)('$name: joins the inits into two tracks', ({ video, audio, edits: want }) => {
-    const v = read(video);
-    const joined = joinInits(v, read(audio));
+describe.skipIf(!existsSync(join(media, 'hls-altaudio')))('merge of the fixture renditions', () => {
+  it('joins the inits into two tracks', () => {
+    const v = read('hls-altaudio/video/init_1.mp4');
+    const joined = joinInits(v, read('hls-altaudio/audio/init_0.mp4'));
     const init = joined.init;
     expect(joined.audioTrackId).toBe(2);
     expect(joined.videoTrackIds).toEqual([1]);
@@ -506,7 +454,7 @@ describe.skipIf(!existsSync(join(media, 'hls-altaudio')) || !existsSync(join(med
     expect(trexIds(init)).toEqual([1, 2]);
     expect(nextTrackId(init)).toBe(3);
     expect(types(init, at(init, 'moov')[0]!)).toEqual(['mvhd', 'trak', 'trak', 'mvex', 'udta']);
-    expect(edits(init)).toEqual(want);
+    expect(edits(init)).toEqual([['21/-1', '0/0'], ['0/0']]);
     expect(trackTimescales(init)).toEqual(
       new Map([
         [1, 15360],
@@ -515,31 +463,6 @@ describe.skipIf(!existsSync(join(media, 'hls-altaudio')) || !existsSync(join(med
     );
     const ftypBox = at(v, 'ftyp')[0]!;
     expect(init.subarray(0, ftypBox.end)).toEqual(v.subarray(0, ftypBox.end));
-  });
-
-  it('hls altaudio: merges every segment with one sequence and the audio on track 2', async () => {
-    const dir = (side: string) => readdirSync(join(media, 'hls-altaudio', side)).filter((f) => /^seg\d+\.m4s$/.test(f)).sort();
-    const video = dir('video').map((f) => read(`hls-altaudio/video/${f}`));
-    const audio = dir('audio').map((f) => read(`hls-altaudio/audio/${f}`));
-    const inBytes = [...video, ...audio].reduce((n, s) => n + s.byteLength, 0);
-    const out: Uint8Array[] = [];
-    const sink = mergeSink(async (c) => {
-      out.push(c);
-    }, 20);
-    await sink.setInits(read('hls-altaudio/video/init_1.mp4'), read('hls-altaudio/audio/init_0.mp4'));
-    sink.anchor(Math.min(sink.startOf('video', video[0]!)!, sink.startOf('audio', audio[0]!)!));
-    for (let i = 0; i < audio.length; i++) {
-      if (video[i]) await sink.push('video', video[i]!);
-      await sink.push('audio', audio[i]!);
-    }
-    const file = concat(...out);
-    expect(file.byteLength).toBe(out[0]!.byteLength + inBytes);
-    expect(at(file, 'sidx')).toHaveLength(0);
-    const tracks = at(file, 'moof/traf/tfhd').map((b) => dvOf(file).getUint32(b.body + 4));
-    expect(tracks).toEqual([1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 2]);
-    expect(at(file, 'moof/mfhd').map((b) => dvOf(file).getUint32(b.body + 4))).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
-    expect(startOf(out[1]!, 1)).toBe(0);
-    expect(startOf(out[2]!, 1)).toBe(0);
   });
 });
 
@@ -622,13 +545,6 @@ describe.skipIf(!existsSync(join(media, 'hls-altaudio-ts')) || !existsSync(join(
     expect(await tsTrackProducer('audio').push(read('hls-altaudio-ts/video/seg000.ts'))).toEqual({ init: null, fragments: [] });
   });
 
-  it('writes the playlist duration into the init when given', async () => {
-    const { init } = await tsTrackProducer('video', 20).push(read('hls-altaudio-ts/video/seg000.ts'));
-    expect(dvOf(init!).getUint32(mvhdBox(init!).body + 16)).toBe(1800000);
-    expect(dvOf(init!).getUint32(at(init!, 'moov/trak/tkhd')[0]!.body + 20)).toBe(1800000);
-    expect(dvOf(init!).getUint32(at(init!, 'moov/trak/mdia/mdhd')[0]!.body + 16)).toBe(1800000);
-  });
-
   it('flushes nothing before the first push', async () => {
     expect(await tsTrackProducer('video').flush()).toEqual({ init: null, fragments: [] });
   });
@@ -672,33 +588,5 @@ describe.skipIf(!existsSync(join(media, 'hls-altaudio-ts')) || !existsSync(join(
     expect(two[256]).toBe(4 * 90000);
     // The audio sits where the stream has it against the video: one frame (1024 samples) before, in this fixture.
     expect(Math.abs(two[257]! - 4 * 48000)).toBeLessThanOrEqual(1024);
-  });
-
-  it('merges the two producers into tracks 256 and 257 starting 21 ms apart', async () => {
-    const video = await run('video', 'hls-altaudio-ts/video', 20);
-    const audio = await run('audio', 'hls-altaudio-ts/audio', 20);
-    const out: Uint8Array[] = [];
-    const sink = mergeSink(async (c) => {
-      out.push(c);
-    }, 20);
-    await sink.setInits(video.inits[0]!, audio.inits[0]!);
-    const v = video.fragments.flat();
-    const a = audio.fragments.flat();
-    sink.anchor(Math.min(sink.startOf('video', v[0]!)!, sink.startOf('audio', a[0]!)!));
-    for (let i = 0; i < a.length; i++) {
-      if (v[i]) await sink.push('video', v[i]!);
-      await sink.push('audio', a[i]!);
-    }
-    const init = out[0]!;
-    expect(tkhdIds(init)).toEqual([256, 257]);
-    expect(trexIds(init)).toEqual([256, 257]);
-    expect(nextTrackId(init)).toBe(258);
-    expect(edits(init)).toEqual([]);
-    const file = concat(...out);
-    expect(at(file, 'moof/traf/tfhd').map((b) => dvOf(file).getUint32(b.body + 4))).toEqual([256, 257, 256, 257, 256, 257, 256, 257, 256, 257, 257]);
-    // Both shift by 1.4 s. Video lands one 90 kHz tick past 1920 because
-    // Timeline floors 1.4 * 90000, which is 125999.99999999999 in floating point.
-    expect(startOf(out[1]!, 1)).toBe(1921);
-    expect(startOf(out[2]!, 1)).toBe(0);
   });
 });

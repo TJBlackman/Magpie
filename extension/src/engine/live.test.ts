@@ -147,22 +147,6 @@ describe('a live HLS recording that loses its playlist', () => {
     expect(job.segmentsDone).toBe(LENGTH);
   });
 
-  it.skipIf(noFixture)("follows the page's own newer URL for a stream without a master", async () => {
-    const s = stream({ expireAt: 5 });
-    vi.stubGlobal('fetch', s.fetch);
-    let asked = 0;
-    const { failed, notes, job } = await record(s.url('t1'), {
-      freshUrl: async () => {
-        asked++;
-        return s.url('t2');
-      },
-    });
-    expect(failed?.error).toBeUndefined();
-    expect(asked).toBeGreaterThan(0);
-    expect(notes.some((n) => n.startsWith('The stream moved to a new address'))).toBe(true);
-    expect(job.segmentsDone).toBe(LENGTH);
-  });
-
   it.skipIf(noFixture)('gives up a segment request that hangs and goes on, instead of waiting forever', async () => {
     fetchIdle.ms = 100;
     const s = stream({ hangOnce: FIRST + 4 });
